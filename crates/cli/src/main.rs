@@ -18,19 +18,38 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use ai_cleaner_core::cache::sweep_caches;
 use ai_cleaner_core::config::{AppPaths, Config};
-use ai_cleaner_core::db::IndexDb;
+use ai_cleaner_core::db::{IndexDb, IndexedProjectRow};
+use ai_cleaner_core::dedupe::{
+    resolve_dedupe_targets, run_dedupe_project, undo_batch, verify_and_repair_links,
+};
+use ai_cleaner_core::duplicates::{
+    detect_duplicates, estimate_reclaimable_npm_allocated, DuplicateCandidate,
+    DEFAULT_MIN_FUZZY_SIMILARITY,
+};
+use ai_cleaner_core::env_setup::{
+    apply_env_plans, managed_cache_env_vars, plan_agent_json_edit, plan_shell_profile_edit,
+    resolve_user_shell_profile, revert_env_changes, EnvSetupReport,
+};
 use ai_cleaner_core::error::CleanerError;
 use ai_cleaner_core::fs_identity;
 use ai_cleaner_core::hasher::{scan_and_hash_tree, HashCache, HashOptions};
-use ai_cleaner_core::lock::{LockStatus, WriterLock};
+use ai_cleaner_core::lock::{unix_now_secs, LockStatus, WriterLock};
+use ai_cleaner_core::metrics::{self, SpaceAccounting, SpaceAccumulator};
+use ai_cleaner_core::prune::{gc_quarantine, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS};
+use ai_cleaner_core::repos::{inspect_git_repo, strip_url_credentials};
 use ai_cleaner_core::scanner::{
     run_scan, ScanMode, ScanReport, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH,
 };
+use ai_cleaner_core::share::ShareRedactor;
+use ai_cleaner_core::store::{discover_stores, ContentStore};
 use ai_cleaner_core::sys;
+use ai_cleaner_core::untracked::score_untracked_batch;
 use ai_cleaner_gui_bridge::{
     ConfigSnapshotDto, DbStatusDto, DoctorReportDto, ErrorDto, FilesystemDto, HashReportDto,
-    IpcRequest, IpcResponse, JsonEnvelope, LockStatusDto,
+    IpcRequest, IpcResponse, JsonEnvelope, LockStatusDto, ReposReportDto, SharedStatusReportDto,
+    StatusReportDto, UntrackedReportDto,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -100,6 +119,136 @@ enum Commands {
     },
     /// Open a live read-only terminal dashboard showing real system measurements.
     Tui,
+    /// Show bloat summary computed from the real index (zero mutations).
+    Status {
+        /// Redact usernames, home paths, repo owner/name, and project names deterministically.
+        #[arg(long)]
+        share: bool,
+    },
+    /// List real Git repositories and credential-stripped remotes from `.git/config`.
+    Repos {
+        /// Optional directory to inspect directly without writing to the index.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// List risk-scored untracked (non-Git) projects using real filesystem signals.
+    Untracked {
+        /// Optional directory to inspect directly without writing to the index.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Detect exact Git clones (via gix root-commit SHA) and fuzzy non-Git duplicates.
+    Duplicates {
+        /// Optional directory to inspect directly without writing to the index.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Minimum content similarity percentage (0-100) for fuzzy non-Git matches.
+        #[arg(long, default_value_t = DEFAULT_MIN_FUZZY_SIMILARITY)]
+        min_similarity: u8,
+    },
+    /// Inspect, verify, garbage-collect, or vacuum the per-filesystem Content-Addressable Store.
+    Store {
+        #[command(subcommand)]
+        action: StoreSubcommand,
+    },
+    /// Simulate (dry-run by default) or apply atomic `node_modules` deduplication.
+    Dedupe {
+        /// Mutate files on disk (default is dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Explicit confirmation required for the first 3 `--apply` runs per project.
+        #[arg(long)]
+        yes: bool,
+        /// Specific project ID or root path (defaults to all indexed projects with node_modules).
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Verify `project_links` against stored BLAKE3 digests and optionally repair drifted blobs.
+    Verify {
+        /// Specific project ID or root path to verify.
+        #[arg(long)]
+        project: Option<String>,
+        /// Re-fetch and re-link drifted blobs from recorded provenance (`blob_origins`).
+        #[arg(long)]
+        repair: bool,
+    },
+    /// Undo a deduplication batch, restoring verified private writable copies.
+    Undo {
+        /// Undo the most recent completed batch.
+        #[arg(long)]
+        last: bool,
+        /// Specific batch undo token (`batch_id`) to roll back.
+        #[arg(long)]
+        batch: Option<String>,
+    },
+    /// Tiered Class A/B/C prune (dry-run by default; renames to same-FS quarantine, never `rm`).
+    Prune {
+        /// Move eligible directories into quarantine (default is dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Confirm quarantine action without prompting.
+        #[arg(long)]
+        yes: bool,
+        /// Specific project ID or root path.
+        #[arg(long)]
+        project: Option<String>,
+        /// Also run quarantine GC for entries older than quarantine_days.
+        #[arg(long)]
+        gc: bool,
+    },
+    /// Wake a hibernated project (instant quarantine rename or manifest replay).
+    Wake {
+        /// Project root path to wake.
+        project: PathBuf,
+    },
+    /// Inspect or sweep real OS/tooling hidden caches (Playwright, HuggingFace, npm, pip, uv, Yarn, Cargo, Gradle).
+    Cache {
+        #[command(subcommand)]
+        action: CacheSubcommand,
+    },
+    /// Configure zero-interception cache environment variables (never creates PATH shims).
+    EnvSetup {
+        /// Apply edits to the shell profile / agent config after showing diff.
+        #[arg(long)]
+        apply: bool,
+        /// Confirm edits without prompting.
+        #[arg(long)]
+        yes: bool,
+        /// Revert all recorded `env_changes` to exact original file bytes.
+        #[arg(long)]
+        revert: bool,
+        /// Optional JSON agent config file path to also update.
+        #[arg(long)]
+        agent_config: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheSubcommand {
+    /// Discover and optionally sweep real cache directories.
+    Sweep {
+        /// Delete confirmed caches (default is dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Confirm sweeping without interactive per-category prompt.
+        #[arg(long)]
+        yes: bool,
+        /// Restrict sweep to one category (playwright, huggingface, npm, pip, uv, yarn, cargo, gradle).
+        #[arg(long)]
+        category: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StoreSubcommand {
+    /// Show real store filesystem, blob count, allocated bytes, refcounts, shards, and quarantine.
+    Status,
+    /// Re-hash every stored blob against its recorded BLAKE3 digest.
+    Verify,
+    /// Evict refcount-0 blobs older than `gc_after_days` within `size_cap_gb` (LRU).
+    Gc,
+    /// Compact journal, purge expired quarantine entries, and checkpoint SQLite WAL.
+    Vacuum,
 }
 
 fn main() -> ExitCode {
@@ -196,6 +345,43 @@ fn dispatch(cli: Cli) -> Result<u8> {
             cmd_tui(&paths, &loaded)?;
             Ok(EXIT_SUCCESS)
         }
+        Commands::Status { share } => cmd_status(&paths, &loaded, share, cli.json),
+        Commands::Repos { path } => cmd_repos(&paths, &loaded, path, cli.json),
+        Commands::Untracked { path } => cmd_untracked(&paths, &loaded, path, cli.json),
+        Commands::Duplicates {
+            path,
+            min_similarity,
+        } => cmd_duplicates(&paths, &loaded, path, min_similarity, cli.json),
+        Commands::Store { action } => cmd_store(&paths, &loaded, action, cli.json),
+        Commands::Dedupe {
+            apply,
+            yes,
+            project,
+        } => cmd_dedupe(&paths, &loaded, apply, yes, project, cli.json),
+        Commands::Verify { project, repair } => {
+            cmd_verify(&paths, &loaded, project, repair, cli.json)
+        }
+        Commands::Undo { last, batch } => cmd_undo(&paths, &loaded, last, batch, cli.json),
+        Commands::Prune {
+            apply,
+            yes,
+            project,
+            gc,
+        } => cmd_prune(&paths, &loaded, apply, yes, project, gc, cli.json),
+        Commands::Wake { project } => cmd_wake(&paths, &loaded, &project, cli.json),
+        Commands::Cache { action } => match action {
+            CacheSubcommand::Sweep {
+                apply,
+                yes,
+                category,
+            } => cmd_cache_sweep(&loaded, apply, yes, category, cli.json),
+        },
+        Commands::EnvSetup {
+            apply,
+            yes,
+            revert,
+            agent_config,
+        } => cmd_env_setup(&paths, &loaded, apply, yes, revert, agent_config, cli.json),
     }
 }
 
@@ -529,9 +715,15 @@ fn print_scan_human(report: &ScanReport, warnings: &[String]) {
     );
     println!("Projects found      : {}", report.projects.len());
     println!("Total files         : {}", report.total_files_seen);
-    println!("Apparent bytes      : {}", report.total_apparent_bytes);
-    println!("Allocated bytes     : {}", report.total_allocated_bytes);
-    println!("Unique-inode bytes  : {}", report.total_unique_inode_bytes);
+    println!("apparent_bytes      : {}  (sum(st_size))", report.total_apparent_bytes);
+    println!(
+        "allocated_bytes     : {}  (sum(st_blocks * 512) / AllocationSize)",
+        report.total_allocated_bytes
+    );
+    println!(
+        "unique_inode_bytes  : {}  (sum over DISTINCT (fs_id, inode) of allocated_bytes)",
+        report.total_unique_inode_bytes
+    );
     println!(
         "Symlinks / escaped  : {} / {}",
         report.symlinks_seen, report.symlinks_escaped
@@ -576,6 +768,1284 @@ fn print_scan_human(report: &ScanReport, warnings: &[String]) {
     for w in warnings {
         println!("warning: {w}");
     }
+}
+
+/// Load real project rows either from an in-memory read-only scan of `path_override`
+/// or from the existing SQLite index (never creates or mutates `index.db`).
+fn load_projects_readonly(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path_override: Option<&Path>,
+) -> Result<(Vec<IndexedProjectRow>, bool, u64)> {
+    let store_root = loaded.config.resolve_store_root(paths);
+    let excluded_roots = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_root,
+    ];
+
+    if let Some(root) = path_override {
+        let req = ScanRequest {
+            scan_root: root.to_path_buf(),
+            mode: ScanMode::Full,
+            max_depth: DEFAULT_DISCOVERY_MAX_DEPTH,
+            config: &loaded.config,
+            excluded_roots,
+            previous_cursor: None,
+            known_project_roots: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let report = run_scan(&req, &cancel, |_| {})?;
+        let rows = report
+            .projects
+            .into_iter()
+            .map(|p| IndexedProjectRow {
+                root_path: p.root_path,
+                device_hex: p.device_hex,
+                ecosystem: Some(p.ecosystem),
+                package_manager: p.package_manager,
+                lockfile_kind: p.lockfile_kind,
+                is_git: p.is_git,
+                is_worktree: p.is_worktree,
+                git_remote_host: p.git_remote_host,
+                git_remote_owner: p.git_remote_owner,
+                git_remote_repo: p.git_remote_repo,
+                has_patches: p.has_patches,
+                is_excluded: p.is_excluded,
+                last_modified: p.last_modified,
+                last_scanned: p.last_scanned,
+                apparent_bytes: p.apparent_bytes,
+                allocated_bytes: p.allocated_bytes,
+                unique_inode_bytes: p.unique_inode_bytes,
+                file_count: p.file_count,
+            })
+            .collect();
+        return Ok((rows, true, 1));
+    }
+
+    if !paths.db_file.exists() {
+        return Ok((Vec::new(), false, 0));
+    }
+
+    let db = IndexDb::open(&paths.db_file)?;
+    let rows = db.load_indexed_projects()?;
+    let scans = db.scan_count()?;
+    Ok((rows, true, scans))
+}
+
+fn build_duplicate_candidates(rows: &[IndexedProjectRow]) -> Vec<DuplicateCandidate> {
+    rows.iter()
+        .map(|row| {
+            let remote_url_sanitized = match (
+                &row.git_remote_host,
+                &row.git_remote_owner,
+                &row.git_remote_repo,
+            ) {
+                (Some(h), Some(o), Some(r)) => Some(strip_url_credentials(&format!("https://{h}/{o}/{r}"))),
+                _ => None,
+            };
+            DuplicateCandidate {
+                root_path: row.root_path.clone(),
+                is_git: row.is_git,
+                package_manager: row.package_manager.clone(),
+                remote_url_sanitized,
+            }
+        })
+        .collect()
+}
+
+fn measure_store_allocated_bytes(store_root: &Path) -> (u64, bool) {
+    if !store_root.exists() {
+        return (0, false);
+    }
+    let (space, _count) = metrics::measure_tree_space(store_root);
+    (space.unique_inode_bytes, true)
+}
+
+fn cmd_status(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    share: bool,
+    json: bool,
+) -> Result<u8> {
+    let (rows, index_initialized, scan_count) = load_projects_readonly(paths, loaded, None)?;
+    let store_root = loaded.config.resolve_store_root(paths);
+    let excluded_roots = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_root.clone(),
+    ];
+
+    let mut nm_acc = SpaceAccumulator::new();
+    let mut venv_acc = SpaceAccumulator::new();
+    let mut pm_pairs: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(rows.len());
+    let mut tracked_git_roots: Vec<PathBuf> = Vec::new();
+    let mut untracked_candidates: Vec<PathBuf> = Vec::new();
+    let mut all_paths: Vec<PathBuf> = Vec::with_capacity(rows.len());
+
+    for row in &rows {
+        all_paths.push(row.root_path.clone());
+        let nm = row.root_path.join("node_modules");
+        if nm.is_dir() {
+            metrics::measure_tree_into(&nm, &mut nm_acc);
+        }
+        for venv_name in [".venv", "venv"] {
+            let vdir = row.root_path.join(venv_name);
+            if vdir.is_dir() {
+                metrics::measure_tree_into(&vdir, &mut venv_acc);
+            }
+        }
+        pm_pairs.push((row.root_path.clone(), row.package_manager.clone()));
+        if row.is_git {
+            tracked_git_roots.push(row.root_path.clone());
+        } else {
+            untracked_candidates.push(row.root_path.clone());
+        }
+    }
+
+    let (reclaimable_npm, npm_shared_paths, store_backed_count) =
+        estimate_reclaimable_npm_allocated(&pm_pairs);
+    let untracked = score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
+    let dup_candidates = build_duplicate_candidates(&rows);
+    let dup_report = detect_duplicates(&dup_candidates, DEFAULT_MIN_FUZZY_SIMILARITY);
+    let (store_size_allocated_bytes, store_exists) = measure_store_allocated_bytes(&store_root);
+
+    let already_shared_paths = npm_shared_paths.saturating_add(dup_report.already_shared_paths);
+    let nm_space: SpaceAccounting = nm_acc.totals();
+    let venv_space: SpaceAccounting = venv_acc.totals();
+
+    let warnings = if share {
+        let redactor = ShareRedactor::from_project_paths(&all_paths);
+        collect_config_warnings(loaded)
+            .into_iter()
+            .map(|w| redactor.redact_text(&w))
+            .collect()
+    } else {
+        collect_config_warnings(loaded)
+    };
+
+    if share {
+        let redactor = ShareRedactor::from_project_paths(&all_paths);
+        let shared_dto = SharedStatusReportDto {
+            project_labels: redactor.labels(),
+            project_count: rows.len(),
+            node_modules_space: nm_space,
+            venv_space,
+            estimated_reclaimable_npm_allocated_bytes: reclaimable_npm,
+            already_shared_paths,
+            already_store_backed_projects: store_backed_count,
+            untracked_count: untracked.len(),
+            duplicate_count: dup_report.duplicate_count(),
+            store_size_allocated_bytes,
+        };
+
+        if json {
+            let env = JsonEnvelope::new("status", shared_dto, warnings);
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("AI-Cleaner Status (shared/redacted)");
+            println!("project_count                      : {}", shared_dto.project_count);
+            if shared_dto.project_labels.is_empty() {
+                println!("projects                           : (none indexed)");
+            } else {
+                println!("projects                           : {}", shared_dto.project_labels.join(", "));
+            }
+            println!(
+                "node_modules_bytes (apparent)      : {} ({})",
+                shared_dto.node_modules_space.apparent_bytes,
+                metrics::format_bytes(shared_dto.node_modules_space.apparent_bytes)
+            );
+            println!(
+                "node_modules_bytes (allocated)     : {} ({})",
+                shared_dto.node_modules_space.allocated_bytes,
+                metrics::format_bytes(shared_dto.node_modules_space.allocated_bytes)
+            );
+            println!(
+                "node_modules_bytes (unique_inode)  : {} ({})",
+                shared_dto.node_modules_space.unique_inode_bytes,
+                metrics::format_bytes(shared_dto.node_modules_space.unique_inode_bytes)
+            );
+            println!(
+                "venv_bytes (apparent)              : {} ({})",
+                shared_dto.venv_space.apparent_bytes,
+                metrics::format_bytes(shared_dto.venv_space.apparent_bytes)
+            );
+            println!(
+                "venv_bytes (allocated)             : {} ({})",
+                shared_dto.venv_space.allocated_bytes,
+                metrics::format_bytes(shared_dto.venv_space.allocated_bytes)
+            );
+            println!(
+                "venv_bytes (unique_inode)          : {} ({})",
+                shared_dto.venv_space.unique_inode_bytes,
+                metrics::format_bytes(shared_dto.venv_space.unique_inode_bytes)
+            );
+            println!(
+                "reclaimable_npm_bytes (allocated)  : {} ({})",
+                shared_dto.estimated_reclaimable_npm_allocated_bytes,
+                metrics::format_bytes(shared_dto.estimated_reclaimable_npm_allocated_bytes)
+            );
+            println!(
+                "already shared                     : {} paths",
+                shared_dto.already_shared_paths
+            );
+            println!(
+                "already store-backed               : {} projects",
+                shared_dto.already_store_backed_projects
+            );
+            println!("untracked_count                    : {}", shared_dto.untracked_count);
+            println!("duplicate_count                    : {}", shared_dto.duplicate_count);
+            println!(
+                "store_size_bytes (allocated)       : {} ({})",
+                shared_dto.store_size_allocated_bytes,
+                metrics::format_bytes(shared_dto.store_size_allocated_bytes)
+            );
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let dto = StatusReportDto {
+        index_initialized,
+        scan_count,
+        project_count: rows.len(),
+        node_modules_space: nm_space,
+        venv_space,
+        estimated_reclaimable_npm_allocated_bytes: reclaimable_npm,
+        already_shared_paths,
+        already_store_backed_projects: store_backed_count,
+        untracked_count: untracked.len(),
+        duplicate_count: dup_report.duplicate_count(),
+        store_size_allocated_bytes,
+        store_exists,
+    };
+
+    if json {
+        let env = JsonEnvelope::new("status", dto, warnings);
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if !dto.index_initialized {
+        println!("(empty state: no index found yet — run `ai-cleaner scan --path <dir>` first)");
+        println!(
+            "store_size_bytes (allocated)       : {} ({})",
+            dto.store_size_allocated_bytes,
+            if dto.store_exists {
+                metrics::format_bytes(dto.store_size_allocated_bytes)
+            } else {
+                "store not created".to_string()
+            }
+        );
+    } else if dto.project_count == 0 {
+        println!("(empty state: index exists with 0 projects across {} scan(s))", dto.scan_count);
+        println!(
+            "store_size_bytes (allocated)       : {} ({})",
+            dto.store_size_allocated_bytes,
+            if dto.store_exists {
+                metrics::format_bytes(dto.store_size_allocated_bytes)
+            } else {
+                "store not created".to_string()
+            }
+        );
+    } else {
+        println!("AI-Cleaner Status ({} scan(s))", dto.scan_count);
+        println!("project_count                      : {}", dto.project_count);
+        println!(
+            "node_modules_bytes (apparent)      : {} ({})",
+            dto.node_modules_space.apparent_bytes,
+            metrics::format_bytes(dto.node_modules_space.apparent_bytes)
+        );
+        println!(
+            "node_modules_bytes (allocated)     : {} ({})",
+            dto.node_modules_space.allocated_bytes,
+            metrics::format_bytes(dto.node_modules_space.allocated_bytes)
+        );
+        println!(
+            "node_modules_bytes (unique_inode)  : {} ({})",
+            dto.node_modules_space.unique_inode_bytes,
+            metrics::format_bytes(dto.node_modules_space.unique_inode_bytes)
+        );
+        println!(
+            "venv_bytes (apparent)              : {} ({})",
+            dto.venv_space.apparent_bytes,
+            metrics::format_bytes(dto.venv_space.apparent_bytes)
+        );
+        println!(
+            "venv_bytes (allocated)             : {} ({})",
+            dto.venv_space.allocated_bytes,
+            metrics::format_bytes(dto.venv_space.allocated_bytes)
+        );
+        println!(
+            "venv_bytes (unique_inode)          : {} ({})",
+            dto.venv_space.unique_inode_bytes,
+            metrics::format_bytes(dto.venv_space.unique_inode_bytes)
+        );
+        println!(
+            "reclaimable_npm_bytes (allocated)  : {} ({})",
+            dto.estimated_reclaimable_npm_allocated_bytes,
+            metrics::format_bytes(dto.estimated_reclaimable_npm_allocated_bytes)
+        );
+        println!(
+            "already shared                     : {} paths",
+            dto.already_shared_paths
+        );
+        println!(
+            "already store-backed               : {} projects",
+            dto.already_store_backed_projects
+        );
+        println!("untracked_count                    : {}", dto.untracked_count);
+        println!("duplicate_count                    : {}", dto.duplicate_count);
+        println!(
+            "store_size_bytes (allocated)       : {} ({})",
+            dto.store_size_allocated_bytes,
+            if dto.store_exists {
+                metrics::format_bytes(dto.store_size_allocated_bytes)
+            } else {
+                "store not created".to_string()
+            }
+        );
+    }
+
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_repos(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path_override: Option<PathBuf>,
+    json: bool,
+) -> Result<u8> {
+    let (rows, index_initialized, _scans) =
+        load_projects_readonly(paths, loaded, path_override.as_deref())?;
+
+    let mut repos = Vec::new();
+    for row in &rows {
+        if row.is_git {
+            if let Some(entry) = inspect_git_repo(
+                &row.root_path,
+                row.is_worktree,
+                row.package_manager.clone(),
+            ) {
+                repos.push(entry);
+            }
+        }
+    }
+    repos.sort_by(|a, b| a.root_path.cmp(&b.root_path));
+
+    let dto = ReposReportDto {
+        repo_count: repos.len(),
+        repos,
+    };
+
+    if json {
+        let env = JsonEnvelope::new("repos", dto, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if !index_initialized {
+        println!("(empty state: no index found yet — run `ai-cleaner scan --path <dir>` or pass `--path <dir>`)");
+    } else if dto.repos.is_empty() {
+        println!("(empty state: no Git repositories found)");
+    } else {
+        println!("Git repositories ({}):", dto.repo_count);
+        for repo in &dto.repos {
+            let wt = if repo.is_worktree { " [worktree]" } else { "" };
+            let sb = if repo.already_store_backed {
+                " [already store-backed]"
+            } else {
+                ""
+            };
+            let sha = repo.root_commit_sha.as_deref().unwrap_or("no-commits");
+            println!(
+                "  {}{}{}  root_sha={}",
+                repo.root_path.display(),
+                wt,
+                sb,
+                sha
+            );
+            if repo.remotes.is_empty() {
+                println!("    (no remotes configured)");
+            } else {
+                for r in &repo.remotes {
+                    println!("    remote {:<10} {}", r.name, r.sanitized_url);
+                }
+            }
+        }
+    }
+
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_untracked(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path_override: Option<PathBuf>,
+    json: bool,
+) -> Result<u8> {
+    let (rows, index_initialized, _scans) =
+        load_projects_readonly(paths, loaded, path_override.as_deref())?;
+    let store_root = loaded.config.resolve_store_root(paths);
+    let excluded_roots = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_root,
+    ];
+
+    let mut tracked_git_roots = Vec::new();
+    let mut untracked_candidates = Vec::new();
+    for row in &rows {
+        if row.is_git {
+            tracked_git_roots.push(row.root_path.clone());
+        } else {
+            untracked_candidates.push(row.root_path.clone());
+        }
+    }
+
+    let projects = score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
+    let dto = UntrackedReportDto {
+        count: projects.len(),
+        projects,
+    };
+
+    if json {
+        let env = JsonEnvelope::new("untracked", dto, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if !index_initialized {
+        println!("(empty state: no index found yet — run `ai-cleaner scan --path <dir>` or pass `--path <dir>`)");
+    } else if dto.projects.is_empty() {
+        println!("(empty state: no untracked projects met the >= 2 risk-signal threshold)");
+    } else {
+        println!("Untracked projects ({}):", dto.count);
+        for p in &dto.projects {
+            let env_label = if p.signals.env_files.is_empty() {
+                "none".to_string()
+            } else {
+                p.signals.env_files.join(",")
+            };
+            let lock_label = p.signals.lockfile.as_deref().unwrap_or("none");
+            let age_label = p
+                .signals
+                .newest_edit_age_days
+                .map(|d| format!("{d:.1}d"))
+                .unwrap_or_else(|| "n/a".to_string());
+            println!(
+                "  score={:.3}  signals={}  alloc={} ({})  {}",
+                p.risk_score,
+                p.signals.signals_present,
+                p.allocated_bytes,
+                metrics::format_bytes(p.allocated_bytes),
+                p.root_path.display()
+            );
+            println!(
+                "    src={} ({:.3})  recency={} ({:.3})  env={} ({:.3})  lockfile={} ({:.3})",
+                p.signals.source_file_count,
+                p.signals.source_score,
+                age_label,
+                p.signals.recency_score,
+                env_label,
+                p.signals.env_score,
+                lock_label,
+                p.signals.lockfile_score
+            );
+        }
+    }
+
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_duplicates(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path_override: Option<PathBuf>,
+    min_similarity: u8,
+    json: bool,
+) -> Result<u8> {
+    let (rows, index_initialized, _scans) =
+        load_projects_readonly(paths, loaded, path_override.as_deref())?;
+    let candidates = build_duplicate_candidates(&rows);
+    let report = detect_duplicates(&candidates, min_similarity.min(100));
+
+    if json {
+        let env = JsonEnvelope::new("duplicates", report, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if !index_initialized {
+        println!("(empty state: no index found yet — run `ai-cleaner scan --path <dir>` or pass `--path <dir>`)");
+    } else {
+        println!(
+            "already shared: {} paths",
+            report.already_shared_paths
+        );
+        println!(
+            "reclaimable (allocated): {} ({})",
+            report.total_reclaimable_allocated_bytes,
+            metrics::format_bytes(report.total_reclaimable_allocated_bytes)
+        );
+
+        if report.exact_git_clones.is_empty() {
+            println!("\nExact Git clones: (empty state: none found)");
+        } else {
+            println!("\nExact Git clones ({}):", report.exact_git_clones.len());
+            for g in &report.exact_git_clones {
+                let remote = g.remote_url_tiebreak.as_deref().unwrap_or("none");
+                println!(
+                    "  root_sha={}  remote={}  reclaimable={} ({})  already_shared={}",
+                    g.root_commit_sha,
+                    remote,
+                    g.reclaimable_allocated_bytes,
+                    metrics::format_bytes(g.reclaimable_allocated_bytes),
+                    g.already_shared_paths
+                );
+                for p in &g.paths {
+                    println!("    - {}", p.display());
+                }
+            }
+        }
+
+        if report.fuzzy_duplicates.is_empty() {
+            println!("\nFuzzy non-Git duplicates: (empty state: none found)");
+        } else {
+            println!("\nFuzzy non-Git duplicates ({}):", report.fuzzy_duplicates.len());
+            for m in &report.fuzzy_duplicates {
+                println!(
+                    "  similarity={}%  matching={}/{}  reclaimable={} ({})  already_shared={}",
+                    m.similarity,
+                    m.matching_files,
+                    m.union_files,
+                    m.reclaimable_allocated_bytes,
+                    metrics::format_bytes(m.reclaimable_allocated_bytes),
+                    m.already_shared_paths
+                );
+                println!("    - {}", m.path_a.display());
+                println!("    - {}", m.path_b.display());
+            }
+        }
+
+        if report.already_store_backed.is_empty() {
+            println!("\nStore-backed projects: (empty state: none found)");
+        } else {
+            println!("\nAlready store-backed ({}):", report.already_store_backed.len());
+            for sb in &report.already_store_backed {
+                println!(
+                    "  - {} [{}] ({})",
+                    sb.project_root.display(),
+                    sb.package_manager,
+                    sb.reason
+                );
+            }
+        }
+    }
+
+    Ok(EXIT_SUCCESS)
+}
+
+fn collect_all_store_handles(paths: &AppPaths, store_base: &Path) -> Vec<ContentStore> {
+    let mut stores = discover_stores(store_base);
+    if paths.db_file.exists() {
+        if let Ok(db) = IndexDb::open(&paths.db_file) {
+            if let Ok(rows) = db.load_indexed_projects() {
+                for r in rows {
+                    if let Ok(info) = fs_identity::inspect_path(&r.root_path) {
+                        if let Ok(st) = ContentStore::resolve_same_filesystem(store_base, &info) {
+                            if !stores.iter().any(|s| s.root() == st.root()) && st.root().exists() {
+                                stores.push(st);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stores
+}
+
+fn cmd_store(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    action: StoreSubcommand,
+    json: bool,
+) -> Result<u8> {
+    let store_base = loaded.config.resolve_store_root(paths);
+    let warnings = collect_config_warnings(loaded);
+
+    match action {
+        StoreSubcommand::Status => {
+            let mut stores = collect_all_store_handles(paths, &store_base);
+            if stores.is_empty() {
+                if let Ok(base_fs) = fs_identity::inspect_path(&paths.data_dir) {
+                    if let Ok(st) = ContentStore::resolve_same_filesystem(&store_base, &base_fs) {
+                        stores.push(st);
+                    }
+                }
+            }
+            let mut statuses = Vec::new();
+            for st in stores {
+                statuses.push(st.status()?);
+            }
+            if json {
+                let env = JsonEnvelope::new("store.status", statuses, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else if statuses.is_empty() || statuses.iter().all(|s| !s.exists) {
+                println!(
+                    "(empty state: no store created yet under {})",
+                    store_base.display()
+                );
+            } else {
+                for s in &statuses {
+                    println!("Store root                : {}", s.store_root.display());
+                    println!(
+                        "Filesystem                : {} ({}{})",
+                        s.device_hex,
+                        s.fs_kind,
+                        s.btrfs_subvol_id
+                            .map(|id| format!(", subvol={id}"))
+                            .unwrap_or_default()
+                    );
+                    println!("Blobs                     : {}", s.blob_count);
+                    println!("Shards                    : {}", s.shard_count);
+                    println!(
+                        "Allocated bytes           : {} ({})",
+                        s.allocated_bytes,
+                        metrics::format_bytes(s.allocated_bytes)
+                    );
+                    println!(
+                        "Unique-inode bytes        : {} ({})",
+                        s.unique_inode_bytes,
+                        metrics::format_bytes(s.unique_inode_bytes)
+                    );
+                    println!(
+                        "Quarantine bytes (alloc)  : {} ({})",
+                        s.quarantine_allocated_bytes,
+                        metrics::format_bytes(s.quarantine_allocated_bytes)
+                    );
+                    println!(
+                        "Journal                   : {} B ({} entries)",
+                        s.journal_bytes, s.journal_entries
+                    );
+                    if s.refcount_histogram.is_empty() {
+                        println!("Refcount histogram        : (empty)");
+                    } else {
+                        let hist: Vec<String> = s
+                            .refcount_histogram
+                            .iter()
+                            .map(|(rc, cnt)| format!("ref={rc}:{cnt}"))
+                            .collect();
+                        println!("Refcount histogram        : {}", hist.join(", "));
+                    }
+                    println!();
+                }
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        StoreSubcommand::Verify => {
+            let stores = collect_all_store_handles(paths, &store_base);
+            let mut reports = Vec::new();
+            let mut any_issue = false;
+            for st in stores {
+                let rep = st.verify_all()?;
+                if !rep.issues.is_empty() {
+                    any_issue = true;
+                }
+                reports.push(rep);
+            }
+            if json {
+                let env = JsonEnvelope::new("store.verify", reports, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else if reports.is_empty() {
+                println!("(empty state: no store present to verify)");
+            } else {
+                for r in &reports {
+                    println!(
+                        "Store {} : verified {} blobs, {} shards, {} issue(s)",
+                        r.store_root.display(),
+                        r.blobs_verified,
+                        r.shards_verified,
+                        r.issues.len()
+                    );
+                    for issue in &r.issues {
+                        println!(
+                            "  [{:?}] {} shard={} ({})",
+                            issue.kind,
+                            issue.digest_hex,
+                            issue.shard_index,
+                            issue.path.display()
+                        );
+                    }
+                }
+            }
+            Ok(if any_issue {
+                EXIT_STORE_INTEGRITY
+            } else {
+                EXIT_SUCCESS
+            })
+        }
+        StoreSubcommand::Gc => {
+            let _lock = WriterLock::acquire(&paths.lock_file)?;
+            let stores = collect_all_store_handles(paths, &store_base);
+            let now = unix_now_secs();
+            let mut reports = Vec::new();
+            for st in stores {
+                reports.push(st.gc(
+                    loaded.config.store.gc_after_days,
+                    loaded.config.store.size_cap_gb,
+                    now,
+                )?);
+            }
+            if json {
+                let env = JsonEnvelope::new("store.gc", reports, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else if reports.is_empty() {
+                println!("(empty state: no store present for garbage collection)");
+            } else {
+                for r in &reports {
+                    println!(
+                        "GC {} : evicted={} blobs, freed={} ({}), protected_by_manifest={}, remaining={}",
+                        r.store_root.display(),
+                        r.blobs_evicted,
+                        r.bytes_freed_allocated,
+                        metrics::format_bytes(r.bytes_freed_allocated),
+                        r.skipped_protected_by_manifest,
+                        metrics::format_bytes(r.remaining_allocated_bytes)
+                    );
+                }
+            }
+            Ok(EXIT_SUCCESS)
+        }
+        StoreSubcommand::Vacuum => {
+            let _lock = WriterLock::acquire(&paths.lock_file)?;
+            let stores = collect_all_store_handles(paths, &store_base);
+            let now = unix_now_secs();
+            let mut reports = Vec::new();
+            for st in stores {
+                reports.push(st.vacuum(now)?);
+            }
+            if paths.db_file.exists() {
+                let db = IndexDb::open(&paths.db_file)?;
+                let _ = db
+                    .connection()
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get::<_, i64>(0));
+            }
+            if json {
+                let env = JsonEnvelope::new("store.vacuum", reports, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else if reports.is_empty() {
+                println!("(empty state: no store present to vacuum)");
+            } else {
+                for r in &reports {
+                    println!(
+                        "Vacuum {} : journal_compacted={} (pruned={}), quarantine_purged={} ({} freed), wal_ok={}",
+                        r.store_root.display(),
+                        r.journal_compacted,
+                        r.journal_entries_pruned,
+                        r.quarantine_entries_purged,
+                        metrics::format_bytes(r.quarantine_bytes_freed),
+                        r.wal_checkpoint_ok
+                    );
+                }
+            }
+            Ok(EXIT_SUCCESS)
+        }
+    }
+}
+
+fn cmd_dedupe(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    apply: bool,
+    yes: bool,
+    project: Option<String>,
+    json: bool,
+) -> Result<u8> {
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    let mut db = IndexDb::open(&paths.db_file)?;
+    let targets = resolve_dedupe_targets(&db, project.as_deref())?;
+    let store_base = loaded.config.resolve_store_root(paths);
+    let excluded_roots = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_base.clone(),
+    ];
+    let warnings = collect_config_warnings(loaded);
+
+    if targets.is_empty() {
+        if json {
+            let env = JsonEnvelope::new(
+                "dedupe",
+                Vec::<ai_cleaner_core::dedupe::DedupeRunReport>::new(),
+                warnings,
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("(empty state: no projects with node_modules found; pass `--project <path>` or run `ai-cleaner scan` first)");
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let cancel = AtomicBool::new(false);
+    let mut reports = Vec::new();
+    for target in targets {
+        if apply && !json {
+            let proj_fs = fs_identity::inspect_path(&target)?;
+            let pid = db.ensure_project_id(&target, &proj_fs)?;
+            let prior = db.get_apply_count(pid)?;
+            if prior < ai_cleaner_core::dedupe::INITIAL_CONFIRM_RUNS {
+                eprintln!(
+                    "WARNING: this will modify files in {} (apply run {} of first {} runs requires --yes)",
+                    target.display(),
+                    prior + 1,
+                    ai_cleaner_core::dedupe::INITIAL_CONFIRM_RUNS
+                );
+            }
+        }
+        let rep = run_dedupe_project(
+            &target,
+            &store_base,
+            &excluded_roots,
+            &loaded.config,
+            &mut db,
+            apply,
+            yes,
+            &cancel,
+            |p| {
+                if !json {
+                    eprint!(
+                        "\r[{}] {}/{} files ({} B)   ",
+                        p.phase, p.files_done, p.files_total, p.bytes_processed
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            },
+        )?;
+        if apply && !json && rep.files_linked > 0 {
+            eprintln!();
+        }
+        reports.push(rep);
+    }
+
+    if json {
+        let env = JsonEnvelope::new("dedupe", reports, warnings);
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        for r in &reports {
+            if let Some(sb_reason) = &r.already_store_backed_reason {
+                println!(
+                    "{} : skipped ({})",
+                    r.project_root.display(),
+                    sb_reason
+                );
+                continue;
+            }
+            let mode = if r.dry_run { "DRY-RUN" } else { "APPLIED" };
+            println!("[{mode}] {}", r.project_root.display());
+            println!("  strategy                  : {:?}", r.strategy);
+            println!("  files_examined            : {}", r.files_examined);
+            println!("  files_linked              : {}", r.files_linked);
+            println!("  blobs_stored              : {}", r.blobs_stored);
+            println!("  shards_created            : {}", r.shards_created);
+            println!("  already_linked_noop       : {}", r.already_linked_noop);
+            println!("  symlinks_skipped          : {}", r.symlinks_skipped);
+            println!(
+                "  before (app/alloc/uniq)   : {} / {} / {}",
+                r.before_space.apparent_bytes,
+                r.before_space.allocated_bytes,
+                r.before_space.unique_inode_bytes
+            );
+            println!(
+                "  after  (app/alloc/uniq)   : {} / {} / {}",
+                r.after_space.apparent_bytes,
+                r.after_space.allocated_bytes,
+                r.after_space.unique_inode_bytes
+            );
+            println!(
+                "  reclaimed (allocated)     : {} ({})",
+                r.reclaimed_allocated_bytes,
+                metrics::format_bytes(r.reclaimed_allocated_bytes)
+            );
+            if let Some(token) = &r.undo_token {
+                println!("  undo_token                : {token}");
+            }
+        }
+    }
+
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_verify(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    project: Option<String>,
+    repair: bool,
+    json: bool,
+) -> Result<u8> {
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    if !paths.db_file.exists() {
+        if json {
+            let env = JsonEnvelope::new(
+                "verify",
+                ai_cleaner_core::dedupe::VerifyReport::default(),
+                collect_config_warnings(loaded),
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("(empty state: no index found yet — nothing to verify)");
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let db = IndexDb::open(&paths.db_file)?;
+    let store_base = loaded.config.resolve_store_root(paths);
+    let report = verify_and_repair_links(&db, &store_base, project.as_deref(), repair)?;
+    let has_unresolved =
+        (report.drifted_count + report.missing_count) > report.repaired_count;
+
+    if json {
+        let env = JsonEnvelope::new("verify", report, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if report.links_checked == 0 {
+        println!("(empty state: 0 recorded project links to verify)");
+    } else {
+        println!(
+            "Checked {} link(s): ok={}, drifted={}, missing={}, repaired={}, unrepairable={}",
+            report.links_checked,
+            report.ok_count,
+            report.drifted_count,
+            report.missing_count,
+            report.repaired_count,
+            report.unrepairable_count
+        );
+        for item in &report.items {
+            let outcome = item.repair_outcome.as_deref().unwrap_or("unrepaired");
+            println!(
+                "  [{:?}] {} -> {} ({outcome})",
+                item.status,
+                item.full_path.display(),
+                item.expected_blob
+            );
+        }
+    }
+
+    Ok(if has_unresolved {
+        EXIT_STORE_INTEGRITY
+    } else {
+        EXIT_SUCCESS
+    })
+}
+
+fn cmd_undo(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    last: bool,
+    batch: Option<String>,
+    json: bool,
+) -> Result<u8> {
+    if !last && batch.is_none() {
+        anyhow::bail!("pass `--last` or `--batch <id>` to select a batch to undo");
+    }
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    let db = IndexDb::open(&paths.db_file)?;
+    let store_base = loaded.config.resolve_store_root(paths);
+    let report = undo_batch(&db, &store_base, batch.as_deref())?;
+
+    if json {
+        let env = JsonEnvelope::new("undo", report, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Undo batch {} complete: restored {} file(s) ({} / {})",
+            report.batch_id,
+            report.files_restored,
+            report.bytes_restored,
+            metrics::format_bytes(report.bytes_restored)
+        );
+        for w in &report.warnings {
+            println!("warning: {w}");
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_prune(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    apply: bool,
+    yes: bool,
+    project: Option<String>,
+    gc: bool,
+    json: bool,
+) -> Result<u8> {
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    let mut db = IndexDb::open(&paths.db_file)?;
+    let store_base = loaded.config.resolve_store_root(paths);
+    let warnings = collect_config_warnings(loaded);
+
+    if gc {
+        let rep = gc_quarantine(&db, unix_now_secs())?;
+        if json {
+            let env = JsonEnvelope::new("prune.gc", rep, warnings);
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!(
+                "Quarantine GC: deleted={} entries, reclaimed={} ({}), skipped_pending_manifest={}",
+                rep.entries_deleted,
+                rep.bytes_reclaimed_allocated,
+                metrics::format_bytes(rep.bytes_reclaimed_allocated),
+                rep.skipped_pending_manifest
+            );
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let targets = if let Some(ref arg) = project {
+        resolve_dedupe_targets(&db, Some(arg))?
+    } else {
+        db.load_indexed_projects()?
+            .into_iter()
+            .map(|p| p.root_path)
+            .collect()
+    };
+
+    if targets.is_empty() {
+        if json {
+            let env = JsonEnvelope::new(
+                "prune",
+                Vec::<ai_cleaner_core::prune::PruneRunReport>::new(),
+                warnings,
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("(empty state: no projects found to prune; pass `--project <path>` or run `ai-cleaner scan`)");
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if apply && !yes {
+        anyhow::bail!("prune --apply moves directories to quarantine; re-run with `--yes` to confirm");
+    }
+
+    let mut reports = Vec::new();
+    for target in targets {
+        let rep = prune_project(
+            &target,
+            &store_base,
+            &mut db,
+            DEFAULT_QUARANTINE_DAYS,
+            apply,
+        )?;
+        reports.push(rep);
+    }
+
+    if json {
+        let env = JsonEnvelope::new("prune", reports, warnings);
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        for r in &reports {
+            let mode = if r.dry_run { "DRY-RUN" } else { "PRUNED" };
+            println!("[{mode}] {}", r.project_root.display());
+            for c in &r.candidates {
+                let status = if c.eligible {
+                    "eligible".to_string()
+                } else {
+                    format!("skipped ({})", c.skip_reason.as_deref().unwrap_or("gated"))
+                };
+                println!(
+                    "  {:<16} [{:?}] {:>10}  {}",
+                    c.name,
+                    c.class,
+                    metrics::format_bytes(c.allocated_bytes),
+                    status
+                );
+            }
+            println!(
+                "  total_quarantined (alloc): {} ({})",
+                r.total_quarantined_allocated_bytes,
+                metrics::format_bytes(r.total_quarantined_allocated_bytes)
+            );
+            if let Some(mp) = &r.manifest_path {
+                println!("  manifest                 : {}", mp.display());
+            }
+            for q in &r.quarantined_dirs {
+                println!(
+                    "  quarantined              : {} -> {} ({})",
+                    q.name,
+                    q.quarantine_path.display(),
+                    metrics::format_bytes(q.allocated_bytes)
+                );
+            }
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_wake(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    project: &Path,
+    json: bool,
+) -> Result<u8> {
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    let db = IndexDb::open(&paths.db_file)?;
+    let store_base = loaded.config.resolve_store_root(paths);
+    let rep = wake_project(project, &store_base, &db)?;
+
+    if json {
+        let env = JsonEnvelope::new("wake", rep, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Woke {} (method={}): renamed={} dirs, relinked={} files, empty_caches={}, missing={}",
+            rep.project_root.display(),
+            rep.method,
+            rep.dirs_restored_by_rename,
+            rep.files_relinked_from_store,
+            rep.empty_caches_recreated,
+            rep.files_missing_from_store
+        );
+        if let Some(msg) = &rep.network_restore_message {
+            println!("  {msg}");
+        }
+        if let Some(cmd) = &rep.network_restore_command {
+            println!(
+                "  restore command `{cmd}` ok={:?}",
+                rep.network_restore_ok
+            );
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_cache_sweep(
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    apply: bool,
+    yes: bool,
+    category: Option<String>,
+    json: bool,
+) -> Result<u8> {
+    let rep = sweep_caches(category.as_deref(), apply, &|item| {
+        if yes {
+            return true;
+        }
+        if json {
+            return false;
+        }
+        if let Some(w) = &item.warning {
+            eprintln!("{w}");
+        }
+        eprint!(
+            "Delete cache '{}' ({}, {})? [y/N] ",
+            item.category,
+            item.path.display(),
+            metrics::format_bytes(item.unique_inode_bytes)
+        );
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).is_ok()
+            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    })?;
+
+    if json {
+        let env = JsonEnvelope::new("cache.sweep", rep, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        let mode = if rep.dry_run { "DRY-RUN" } else { "SWEPT" };
+        println!("Cache Sweep [{mode}]");
+        for c in &rep.categories {
+            let state = if c.swept {
+                "deleted".to_string()
+            } else if let Some(r) = &c.skip_reason {
+                r.clone()
+            } else {
+                "would delete".to_string()
+            };
+            println!(
+                "  {:<12} {:>10}  {}  [{}]",
+                c.category,
+                metrics::format_bytes(c.unique_inode_bytes),
+                c.path.display(),
+                state
+            );
+            if let Some(w) = &c.warning {
+                println!("    {w}");
+            }
+        }
+        println!(
+            "Total allocated: {} ({}), reclaimed: {} ({})",
+            rep.total_allocated_bytes,
+            metrics::format_bytes(rep.total_allocated_bytes),
+            rep.total_reclaimed_allocated_bytes,
+            metrics::format_bytes(rep.total_reclaimed_allocated_bytes)
+        );
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_env_setup(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    apply: bool,
+    yes: bool,
+    revert: bool,
+    agent_config: Option<PathBuf>,
+    json: bool,
+) -> Result<u8> {
+    let _lock = WriterLock::acquire(&paths.lock_file)?;
+    let db = IndexDb::open(&paths.db_file)?;
+    let warnings = collect_config_warnings(loaded);
+
+    if revert {
+        let count = revert_env_changes(&db)?;
+        let rep = EnvSetupReport {
+            dry_run: false,
+            applied: false,
+            reverted: true,
+            plans: Vec::new(),
+            files_reverted: count,
+        };
+        if json {
+            let env = JsonEnvelope::new("env_setup.revert", rep, warnings);
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("Reverted {count} file(s) from recorded env_changes snapshots.");
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let store_base = loaded.config.resolve_store_root(paths);
+    let kvs = managed_cache_env_vars(&store_base);
+    let mut plans = Vec::new();
+    if let Some(profile) = resolve_user_shell_profile() {
+        plans.push(plan_shell_profile_edit(&profile, &kvs, cfg!(target_os = "windows"))?);
+    }
+    if let Some(agent_path) = agent_config {
+        plans.push(plan_agent_json_edit(&agent_path, &kvs)?);
+    }
+
+    let mut applied = false;
+    if apply {
+        let any_change = plans.iter().any(|p| !p.already_applied);
+        if any_change && !yes {
+            anyhow::bail!("env-setup --apply modifies shell/config files; review diff above and re-run with `--yes`");
+        }
+        if any_change {
+            apply_env_plans(&db, &plans)?;
+            applied = true;
+        }
+    }
+
+    let rep = EnvSetupReport {
+        dry_run: !apply,
+        applied,
+        reverted: false,
+        plans,
+        files_reverted: 0,
+    };
+
+    if json {
+        let env = JsonEnvelope::new("env_setup", rep, warnings);
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        for p in &rep.plans {
+            println!("Target: {} [{}]", p.target_path.display(), p.kind);
+            println!("{}", p.diff_preview);
+        }
+        if rep.applied {
+            println!("Applied environment setup (revert anytime with `ai-cleaner env-setup --revert`).");
+        }
+    }
+    Ok(EXIT_SUCCESS)
 }
 
 fn cmd_hash(
@@ -628,7 +2098,7 @@ fn query_daemon_status(paths: &AppPaths) -> Option<ai_cleaner_gui_bridge::Daemon
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     match serde_json::from_str::<IpcResponse>(line.trim()).ok()? {
-        IpcResponse::Ok { daemon } => Some(daemon),
+        IpcResponse::Ok { daemon, .. } => Some(daemon),
         _ => None,
     }
 }

@@ -171,13 +171,14 @@ fn three_byte_metrics_distinguish_hardlinked_duplicates() {
     assert_eq!(report.projects.len(), 1);
     let p = &report.projects[0];
 
-    // Both hardlinks contribute to apparent_bytes, but unique_inode_bytes counts the shared inode once.
+    // Both hardlinks contribute to apparent_bytes and allocated_bytes, while
+    // unique_inode_bytes sums allocated_bytes over DISTINCT (fs_id, inode).
     assert!(p.apparent_bytes > p.unique_inode_bytes);
+    assert!(p.allocated_bytes > p.unique_inode_bytes);
     assert_eq!(
-        p.apparent_bytes - p.unique_inode_bytes,
+        p.allocated_bytes - p.unique_inode_bytes,
         payload.len() as u64
     );
-    assert!(p.allocated_bytes > 0);
 }
 
 #[test]

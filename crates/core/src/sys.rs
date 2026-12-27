@@ -86,6 +86,10 @@ mod imp {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     };
+    use windows_sys::Win32::System::RestartManager::{
+        RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+        RM_PROCESS_INFO,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -228,6 +232,157 @@ mod imp {
         } else {
             Some(info.AllocationSize.max(0) as u64)
         }
+    }
+
+    /// Query real OS hard-link count (`FILE_STANDARD_INFO.NumberOfLinks`) without
+    /// following symlinks/reparse points.
+    pub fn query_link_count(path: &Path) -> Option<u64> {
+        let ext = to_extended_path(path);
+        let wide = to_wide_null(ext.as_os_str());
+        // SAFETY: `wide` is null-terminated UTF-16; opens attributes-only handle without following reparse points.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut info: FILE_STANDARD_INFO = unsafe {
+            // SAFETY: `FILE_STANDARD_INFO` is a plain C POD struct where all-zero is valid.
+            zeroed()
+        };
+        // SAFETY: `handle` is open and valid; `info` points to `size_of::<FILE_STANDARD_INFO>()` writable bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(info.NumberOfLinks as u64)
+        }
+    }
+
+    /// Detect processes holding open file handles inside `dir` via Windows
+    /// Restart Manager (`RmStartSession` / `RmRegisterResources` / `RmGetList`).
+    pub fn find_open_handles_in_dir(dir: &Path) -> Vec<u32> {
+        use std::collections::BTreeSet;
+        use walkdir::WalkDir;
+
+        const ERROR_MORE_DATA: u32 = 234;
+        const BATCH_SIZE: usize = 256;
+
+        let ext_dir = to_extended_path(dir);
+        if !ext_dir.exists() {
+            return Vec::new();
+        }
+
+        let mut file_wides: Vec<Vec<u16>> = Vec::new();
+        for entry in WalkDir::new(&ext_dir).follow_links(false).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                let clean = strip_extended_prefix(entry.path());
+                file_wides.push(to_wide_null(clean.as_os_str()));
+            }
+        }
+        if file_wides.is_empty() {
+            return Vec::new();
+        }
+
+        let mut session: u32 = 0;
+        let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+        // SAFETY: `session` and `session_key` are valid writable buffers sized per `CCH_RM_SESSION_KEY + 1`.
+        let rc = unsafe { RmStartSession(&mut session, 0, session_key.as_mut_ptr()) };
+        if rc != 0 {
+            return Vec::new();
+        }
+
+        struct RmSessionGuard(u32);
+        impl Drop for RmSessionGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was opened by `RmStartSession`.
+                unsafe {
+                    RmEndSession(self.0);
+                }
+            }
+        }
+        let _guard = RmSessionGuard(session);
+
+        for chunk in file_wides.chunks(BATCH_SIZE) {
+            let ptrs: Vec<*const u16> = chunk.iter().map(|w| w.as_ptr()).collect();
+            // SAFETY: `ptrs` holds `chunk.len()` valid null-terminated UTF-16 file path pointers.
+            let reg_rc = unsafe {
+                RmRegisterResources(
+                    session,
+                    ptrs.len() as u32,
+                    ptrs.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if reg_rc != 0 {
+                continue;
+            }
+        }
+
+        let mut needed: u32 = 0;
+        let mut count: u32 = 0;
+        let mut reboot_reasons: u32 = 0;
+        // SAFETY: First `RmGetList` call with null buffer queries `needed` entry count.
+        let rc1 = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                std::ptr::null_mut(),
+                &mut reboot_reasons,
+            )
+        };
+        if rc1 != ERROR_MORE_DATA || needed == 0 {
+            return Vec::new();
+        }
+
+        let mut infos: Vec<RM_PROCESS_INFO> = Vec::with_capacity(needed as usize);
+        // SAFETY: `RM_PROCESS_INFO` is POD; resizing to `needed` zeroed entries prepares writable buffer.
+        infos.resize_with(needed as usize, || unsafe { zeroed() });
+        count = needed;
+        // SAFETY: `infos` has capacity `count` writable `RM_PROCESS_INFO` structs.
+        let rc2 = unsafe {
+            RmGetList(
+                session,
+                &mut needed,
+                &mut count,
+                infos.as_mut_ptr(),
+                &mut reboot_reasons,
+            )
+        };
+        if rc2 != 0 && rc2 != ERROR_MORE_DATA {
+            return Vec::new();
+        }
+
+        let self_pid = std::process::id();
+        let mut pids = BTreeSet::new();
+        for info in infos.into_iter().take(count as usize) {
+            let pid = info.Process.dwProcessId;
+            if pid != 0 && pid != self_pid {
+                pids.insert(pid);
+            }
+        }
+        pids.into_iter().collect()
     }
 
     /// Return `true` when the current Windows process token has elevated privileges.
@@ -707,6 +862,10 @@ mod imp {
         let parent_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
         Some(strip_extended_prefix(&parent_path).join(child_name))
     }
+
+    pub fn try_reflink_file(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
+        Ok(false)
+    }
 }
 
 // ============================================================================
@@ -844,6 +1003,101 @@ mod imp {
         Some(meta.blocks().saturating_mul(POSIX_STAT_BLOCK_BYTES))
     }
 
+    pub fn query_link_count(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(meta.nlink())
+    }
+
+    pub fn find_open_handles_in_dir(dir: &Path) -> Vec<u32> {
+        use std::collections::BTreeSet;
+        let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+            return Vec::new();
+        };
+        let self_pid = std::process::id();
+        let mut pids = BTreeSet::new();
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(proc_entries) = std::fs::read_dir("/proc") {
+                for proc_entry in proc_entries.flatten() {
+                    let Ok(pid) = proc_entry.file_name().to_string_lossy().parse::<u32>() else {
+                        continue;
+                    };
+                    if pid == 0 || pid == self_pid {
+                        continue;
+                    }
+                    let proc_path = proc_entry.path();
+                    if let Ok(cwd) = std::fs::read_link(proc_path.join("cwd")) {
+                        if cwd.starts_with(&canon_dir) {
+                            pids.insert(pid);
+                            continue;
+                        }
+                    }
+                    if let Ok(fds) = std::fs::read_dir(proc_path.join("fd")) {
+                        for fd in fds.flatten() {
+                            if let Ok(target) = std::fs::read_link(fd.path()) {
+                                if target.starts_with(&canon_dir) {
+                                    pids.insert(pid);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("lsof")
+                .args(["-F", "p", "+D"])
+                .arg(&canon_dir)
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix('p') {
+                        if let Ok(pid) = rest.trim().parse::<u32>() {
+                            if pid != 0 && pid != self_pid {
+                                pids.insert(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pids.into_iter().collect()
+    }
+
+    pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Linux `<linux/fs.h>` `FICLONE` (`_IOW(0x94, 9, int)` = 0x4004_9409).
+            const FICLONE: libc::Ioctl = 0x4004_9409_u32 as libc::Ioctl;
+            let src_file = std::fs::File::open(src)?;
+            let dst_file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)?;
+            // SAFETY: `dst_file` and `src_file` are valid open file descriptors; `FICLONE` takes `src_fd` as an `int`.
+            let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            return Ok(false);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (src, dst);
+            Ok(false)
+        }
+    }
+
     pub fn is_process_elevated() -> bool {
         // SAFETY: `geteuid()` is a trivial thread-safe POSIX syscall with no pointer arguments.
         unsafe { libc::geteuid() == 0 }
@@ -898,6 +1152,23 @@ pub fn query_os_fs_identity(path: &Path) -> Result<OsFsIdentity, String> {
 /// without following symlinks.
 pub fn query_allocated_bytes(path: &Path) -> Option<u64> {
     imp::query_allocated_bytes(path)
+}
+
+/// Query real OS hard-link count (`NumberOfLinks` on Windows, `st_nlink` on Unix)
+/// without following symlinks.
+pub fn query_link_count(path: &Path) -> Option<u64> {
+    imp::query_link_count(path)
+}
+
+/// Detect running processes holding open handles or working directories inside `dir`.
+pub fn find_open_handles_in_dir(dir: &Path) -> Vec<u32> {
+    imp::find_open_handles_in_dir(dir)
+}
+
+/// Attempt OS copy-on-write reflink (`FICLONE` on Linux). Returns `Ok(true)` if
+/// reflinked, `Ok(false)` when unsupported so caller falls back to hard link or copy.
+pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    imp::try_reflink_file(src, dst)
 }
 
 /// Return `true` if the current process is elevated (Administrator on Windows, euid 0 on Unix).

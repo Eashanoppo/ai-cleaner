@@ -45,6 +45,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_Threading",
 ] }
 tempfile = "3.27.0"

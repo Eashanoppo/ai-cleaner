@@ -439,7 +439,8 @@ fn store_journal_and_planner_work_end_to_end() {
     assert_eq!(store.verify_blob(&digest).unwrap(), 27);
     let blob_path = store.blob_path(&digest).unwrap();
     assert!(store.contains_path(&blob_path));
-    assert!(fs::metadata(&blob_path).unwrap().permissions().readonly());
+    // Blobs MUST remain ordinary writable files (Prompt 3 §2: no 0444 / read-only bit).
+    assert!(!fs::metadata(&blob_path).unwrap().permissions().readonly());
 
     // Journal records Begin and detects incomplete ops until Done is appended.
     let mut journal = WriteAheadJournal::open(store.journal_path()).unwrap();

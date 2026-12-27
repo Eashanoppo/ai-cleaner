@@ -24,6 +24,7 @@ use crate::error::{CleanerError, Result};
 use crate::fs_identity::{self, is_self_excluded, FilesystemInfo};
 use crate::lock::unix_now_secs;
 use crate::long_path::{strip_extended_prefix, to_extended_path, validate_windows_path};
+use crate::metrics::{InodeKey, SpaceAccumulator};
 use crate::sys::{self, IncrementalCursor, JournalQueryOutcome};
 
 /// Default depth bound for Pass A manifest discovery when caller does not override it.
@@ -297,11 +298,11 @@ where
     }
 
     // Pass B: measure every discovered project root without following symlinks.
+    // `global_space` tracks distinct `(fs_id, inode)` across ALL projects so
+    // `total_unique_inode_bytes` never double-counts cross-project hard links.
     let mut projects = Vec::with_capacity(discovered.len());
     let mut fs_map: BTreeMap<String, FilesystemInfo> = BTreeMap::new();
-    let mut total_apparent_bytes = 0u64;
-    let mut total_allocated_bytes = 0u64;
-    let mut total_unique_inode_bytes = 0u64;
+    let mut global_space = SpaceAccumulator::new();
     let mut total_files_seen = 0u64;
     let mut total_symlinks_seen = 0u64;
     let mut total_symlinks_escaped = 0u64;
@@ -332,6 +333,7 @@ where
             &root,
             &canon_root,
             fs_info.as_ref(),
+            &mut global_space,
             cancel,
             &mut issues,
             &mut skipped_permission_denied,
@@ -341,16 +343,13 @@ where
             &mut skipped_cycles,
         );
 
-        total_apparent_bytes = total_apparent_bytes.saturating_add(measured.apparent_bytes);
-        total_allocated_bytes = total_allocated_bytes.saturating_add(measured.allocated_bytes);
-        total_unique_inode_bytes =
-            total_unique_inode_bytes.saturating_add(measured.unique_inode_bytes);
         total_files_seen = total_files_seen.saturating_add(measured.file_count);
         total_symlinks_seen = total_symlinks_seen.saturating_add(measured.symlinks_seen);
         total_symlinks_escaped = total_symlinks_escaped.saturating_add(measured.symlinks_escaped);
 
         projects.push(measured);
 
+        let totals = global_space.totals();
         let elapsed_secs = timer.elapsed().as_secs_f64().max(0.000_001);
         let files_per_sec = total_files_seen as f64 / elapsed_secs;
         let done = idx + 1;
@@ -366,11 +365,16 @@ where
             projects_done: done,
             projects_total: total_projects,
             files_processed: total_files_seen,
-            apparent_bytes: total_apparent_bytes,
+            apparent_bytes: totals.apparent_bytes,
             files_per_sec,
             eta_seconds,
         });
     }
+
+    let totals = global_space.totals();
+    let total_apparent_bytes = totals.apparent_bytes;
+    let total_allocated_bytes = totals.allocated_bytes;
+    let total_unique_inode_bytes = totals.unique_inode_bytes;
 
     let duration_ms = timer.elapsed().as_millis() as u64;
     let elapsed_secs = timer.elapsed().as_secs_f64().max(0.000_001);
@@ -767,6 +771,7 @@ fn measure_project_pass_b(
     root: &DiscoveredRoot,
     scan_root: &Path,
     fs_info: Option<&FilesystemInfo>,
+    global_space: &mut SpaceAccumulator,
     cancel: &AtomicBool,
     issues: &mut Vec<ScanIssue>,
     skipped_perm: &mut u64,
@@ -776,15 +781,12 @@ fn measure_project_pass_b(
     skipped_cycles: &mut u64,
 ) -> ProjectRecord {
     let ext_root = to_extended_path(&root.path);
-    let mut apparent_bytes = 0u64;
-    let mut allocated_bytes = 0u64;
-    let mut unique_inode_bytes = 0u64;
+    let mut project_space = SpaceAccumulator::new();
     let mut file_count = 0u64;
     let mut symlinks_seen = 0u64;
     let mut symlinks_escaped = 0u64;
     let mut last_modified = 0u64;
 
-    let mut seen_file_inodes: HashSet<(String, u64)> = HashSet::new();
     let mut seen_dir_inodes: HashSet<(String, u64)> = HashSet::new();
 
     let mut walker = WalkDir::new(&ext_root).follow_links(false).into_iter();
@@ -895,22 +897,21 @@ fn measure_project_pass_b(
 
         file_count += 1;
         let len = meta.len();
-        apparent_bytes = apparent_bytes.saturating_add(len);
-
         let alloc = sys::query_allocated_bytes(entry_ext_path).unwrap_or(len);
-        allocated_bytes = allocated_bytes.saturating_add(alloc);
+        let inode_key = file_id::get_file_id(entry_ext_path)
+            .ok()
+            .map(|fid| InodeKey::from_file_id(&fid));
 
-        match file_id::get_file_id(entry_ext_path) {
-            Ok(fid) => {
-                if seen_file_inodes.insert(file_id_to_key(&fid)) {
-                    unique_inode_bytes = unique_inode_bytes.saturating_add(len);
-                }
-            }
-            Err(_) => {
-                unique_inode_bytes = unique_inode_bytes.saturating_add(len);
-            }
-        }
+        // Both per-project and global unique_inode_bytes sum `allocated_bytes`
+        // over DISTINCT `(fs_id, inode)` — never apparent size, never double-counted.
+        project_space.record(len, alloc, inode_key.clone());
+        global_space.record(len, alloc, inode_key);
     }
+
+    let proj_totals = project_space.totals();
+    let apparent_bytes = proj_totals.apparent_bytes;
+    let allocated_bytes = proj_totals.allocated_bytes;
+    let unique_inode_bytes = proj_totals.unique_inode_bytes;
 
     let ghost_venvs = detect_ghost_venvs(&root.path);
 

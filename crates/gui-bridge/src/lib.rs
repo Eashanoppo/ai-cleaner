@@ -6,12 +6,21 @@
 
 use std::collections::BTreeMap;
 
+use ai_cleaner_core::cache::CacheSweepReport;
 use ai_cleaner_core::config::{AppPaths, Config};
 use ai_cleaner_core::db::DbStatus;
+use ai_cleaner_core::dedupe::{DedupeRunReport, UndoReport, VerifyReport};
+use ai_cleaner_core::duplicates::DuplicateReport;
+use ai_cleaner_core::env_setup::EnvSetupReport;
 use ai_cleaner_core::fs_identity::{FilesystemInfo, LinkProbeOutcome};
 use ai_cleaner_core::hasher::HashSummary;
 use ai_cleaner_core::lock::LockStatus;
+use ai_cleaner_core::metrics::SpaceAccounting;
+use ai_cleaner_core::prune::{PruneRunReport, QuarantineGcReport, WakeReport};
+use ai_cleaner_core::repos::RepoEntry;
 use ai_cleaner_core::scanner::ScanReport;
+use ai_cleaner_core::store::{StoreGcReport, StoreStatus, StoreVacuumReport, StoreVerifyReport};
+use ai_cleaner_core::untracked::UntrackedProjectEntry;
 use serde::{Deserialize, Serialize};
 
 /// Schema version for the unified CLI `--json` envelope (Prompt 1 Item 6).
@@ -47,6 +56,9 @@ pub struct ConfigSnapshotDto {
     pub resolved_store_root: String,
 }
 
+/// IPC protocol version emitted on every daemon frame.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
 /// Runtime status returned by `daemon` over local IPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusDto {
@@ -54,8 +66,21 @@ pub struct DaemonStatusDto {
     pub hostname: String,
     pub started_at: u64,
     pub heartbeat_at: u64,
+    pub active_job: Option<String>,
+    pub paused_on_battery: bool,
+    pub auto_prune_enabled: bool,
+    pub watched_roots: usize,
     pub db: DbStatus,
     pub lock_path: String,
+}
+
+/// Event frame emitted by the daemon event stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonEventDto {
+    pub protocol_version: u32,
+    pub kind: String,
+    pub message: String,
+    pub ts: u64,
 }
 
 /// IPC request frame (newline-delimited JSON).
@@ -64,6 +89,8 @@ pub struct DaemonStatusDto {
 pub enum IpcRequest {
     Ping,
     Status,
+    Subscribe,
+    StartJob { kind: String, path: Option<String> },
     Shutdown,
 }
 
@@ -71,10 +98,12 @@ pub enum IpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
-    Pong { pid: u32 },
-    Ok { daemon: DaemonStatusDto },
-    ShuttingDown,
-    Error { message: String },
+    Pong { pid: u32, protocol_version: u32 },
+    Ok { daemon: DaemonStatusDto, protocol_version: u32 },
+    JobAccepted { kind: String, protocol_version: u32 },
+    Event { event: DaemonEventDto },
+    ShuttingDown { protocol_version: u32 },
+    Error { message: String, protocol_version: u32 },
 }
 
 /// Snapshot of database health and exact table row counts.
@@ -228,6 +257,74 @@ impl LockStatusDto {
 
 /// Re-exported Phase 0 scan report for JSON bridge serialization.
 pub type ScanReportDto = ScanReport;
+
+/// Bloat summary emitted by `ai-cleaner status [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusReportDto {
+    pub index_initialized: bool,
+    pub scan_count: u64,
+    pub project_count: usize,
+    pub node_modules_space: SpaceAccounting,
+    pub venv_space: SpaceAccounting,
+    pub estimated_reclaimable_npm_allocated_bytes: u64,
+    pub already_shared_paths: u64,
+    pub already_store_backed_projects: usize,
+    pub untracked_count: usize,
+    pub duplicate_count: usize,
+    pub store_size_allocated_bytes: u64,
+    pub store_exists: bool,
+}
+
+/// Deterministic, redacted bloat summary emitted by `ai-cleaner status --share [--json]`.
+///
+/// Contains NO usernames, home paths, repository owners/names, project names,
+/// or volatile runtime timestamps — byte-identical across runs on the same machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedStatusReportDto {
+    pub project_labels: Vec<String>,
+    pub project_count: usize,
+    pub node_modules_space: SpaceAccounting,
+    pub venv_space: SpaceAccounting,
+    pub estimated_reclaimable_npm_allocated_bytes: u64,
+    pub already_shared_paths: u64,
+    pub already_store_backed_projects: usize,
+    pub untracked_count: usize,
+    pub duplicate_count: usize,
+    pub store_size_allocated_bytes: u64,
+}
+
+/// Report emitted by `ai-cleaner repos [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReposReportDto {
+    pub repo_count: usize,
+    pub repos: Vec<RepoEntry>,
+}
+
+/// Report emitted by `ai-cleaner untracked [--json]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UntrackedReportDto {
+    pub count: usize,
+    pub projects: Vec<UntrackedProjectEntry>,
+}
+
+/// Re-exported duplicate detection report for JSON bridge serialization.
+pub type DuplicatesReportDto = DuplicateReport;
+
+/// Re-exported store status list for JSON bridge serialization.
+pub type StoreStatusListDto = Vec<StoreStatus>;
+pub type StoreVerifyListDto = Vec<StoreVerifyReport>;
+pub type StoreGcListDto = Vec<StoreGcReport>;
+pub type StoreVacuumListDto = Vec<StoreVacuumReport>;
+
+/// Re-exported dedupe / verify / undo / prune / wake / cache / env-setup DTOs.
+pub type DedupeReportListDto = Vec<DedupeRunReport>;
+pub type VerifyReportDto = VerifyReport;
+pub type UndoReportDto = UndoReport;
+pub type PruneReportListDto = Vec<PruneRunReport>;
+pub type WakeReportDto = WakeReport;
+pub type QuarantineGcReportDto = QuarantineGcReport;
+pub type CacheSweepReportDto = CacheSweepReport;
+pub type EnvSetupReportDto = EnvSetupReport;
 
 /// Structured error envelope for `--json` output.
 #[derive(Debug, Clone, Serialize, Deserialize)]

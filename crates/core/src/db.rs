@@ -23,9 +23,9 @@ use crate::sys::IncrementalCursor;
 pub const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Latest schema version applied by `migrate()`.
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
-/// Tables expected in a healthy AI-Cleaner database (Task 7 + additive v2 hash_cache).
+/// Tables expected in a healthy AI-Cleaner database.
 pub const ALL_TABLES: &[&str] = &[
     "filesystems",
     "projects",
@@ -39,6 +39,10 @@ pub const ALL_TABLES: &[&str] = &[
     "secrets_findings",
     "scans",
     "hash_cache",
+    "store_shards",
+    "project_apply_runs",
+    "project_hibernation",
+    "daemon_notifications",
 ];
 
 /// Health and exact row-count snapshot of the index database.
@@ -50,6 +54,72 @@ pub struct DbStatus {
     pub integrity_ok: bool,
     pub recovered_from_corrupt: bool,
     pub table_counts: BTreeMap<String, u64>,
+}
+
+/// Real project metadata row read back from the SQLite `projects` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedProjectRow {
+    pub root_path: PathBuf,
+    pub device_hex: String,
+    pub ecosystem: Option<String>,
+    pub package_manager: Option<String>,
+    pub lockfile_kind: Option<String>,
+    pub is_git: bool,
+    pub is_worktree: bool,
+    pub git_remote_host: Option<String>,
+    pub git_remote_owner: Option<String>,
+    pub git_remote_repo: Option<String>,
+    pub has_patches: bool,
+    pub is_excluded: bool,
+    pub last_modified: u64,
+    pub last_scanned: u64,
+    pub apparent_bytes: u64,
+    pub allocated_bytes: u64,
+    pub unique_inode_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Recorded link row from `project_links` joined with its project root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLinkRow {
+    pub project_id: i64,
+    pub project_root: PathBuf,
+    pub rel_path: String,
+    pub blob_id: String,
+    pub size: u64,
+    pub linked_at: u64,
+}
+
+/// Provenance row from `blob_origins`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobOriginRow {
+    pub sha256: String,
+    pub ecosystem: String,
+    pub package_name: String,
+    pub version: String,
+    pub inner_path: String,
+}
+
+/// Quarantine row loaded from `index.db::quarantine`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineDbRow {
+    pub id: i64,
+    pub project_id: i64,
+    pub original_path: PathBuf,
+    pub quarantine_path: PathBuf,
+    pub bytes: u64,
+    pub expires_at: u64,
+}
+
+/// Environment change audit row loaded from `index.db::env_changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvChangeDbRow {
+    pub id: i64,
+    pub kind: String,
+    pub target_path: String,
+    pub key: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
 }
 
 /// Handle owning a single SQLite connection configured with WAL and safety pragmas.
@@ -187,6 +257,22 @@ impl IndexDb {
             )?;
         }
 
+        if current < 3 {
+            tx.execute_batch(MIGRATION_V3_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (3, ?1);",
+                [now],
+            )?;
+        }
+
+        if current < 4 {
+            tx.execute_batch(MIGRATION_V4_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_version (version, applied_at) VALUES (4, ?1);",
+                [now],
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
     }
@@ -269,6 +355,475 @@ impl IndexDb {
     /// Borrow the inner SQLite connection for advanced queries in core/tests.
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Snapshot of a project row loaded from the real SQLite index.
+    pub fn load_indexed_projects(&self) -> Result<Vec<IndexedProjectRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT root_path, device_hex, ecosystem, package_manager, lockfile_kind,
+                    is_git, is_worktree, git_remote_host, git_remote_owner, git_remote_repo,
+                    has_patches, is_excluded, last_modified, last_scanned,
+                    apparent_bytes, allocated_bytes, unique_inode_bytes, file_count
+             FROM projects
+             ORDER BY root_path ASC;",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(IndexedProjectRow {
+                root_path: PathBuf::from(row.get::<_, String>(0)?),
+                device_hex: row.get(1)?,
+                ecosystem: row.get(2)?,
+                package_manager: row.get(3)?,
+                lockfile_kind: row.get(4)?,
+                is_git: row.get::<_, i64>(5)? != 0,
+                is_worktree: row.get::<_, i64>(6)? != 0,
+                git_remote_host: row.get(7)?,
+                git_remote_owner: row.get(8)?,
+                git_remote_repo: row.get(9)?,
+                has_patches: row.get::<_, i64>(10)? != 0,
+                is_excluded: row.get::<_, i64>(11)? != 0,
+                last_modified: row.get::<_, Option<i64>>(12)?.unwrap_or(0).max(0) as u64,
+                last_scanned: row.get::<_, Option<i64>>(13)?.unwrap_or(0).max(0) as u64,
+                apparent_bytes: row.get::<_, i64>(14)?.max(0) as u64,
+                allocated_bytes: row.get::<_, i64>(15)?.max(0) as u64,
+                unique_inode_bytes: row.get::<_, i64>(16)?.max(0) as u64,
+                file_count: row.get::<_, i64>(17)?.max(0) as u64,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return the total count of scan records persisted in `scans`.
+    pub fn scan_count(&self) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM scans;", [], |row| row.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Look up or insert a project row (returning its SQLite `id`).
+    pub fn ensure_project_id(&self, project_root: &Path, fs: &FilesystemInfo) -> Result<i64> {
+        self.upsert_filesystem(fs)?;
+        let root_str = project_root.to_string_lossy().to_string();
+        if let Some(id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM projects WHERE root_path = ?1;",
+                [&root_str],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(id);
+        }
+
+        let now = unix_now_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO projects (root_path, device_hex, ecosystem, last_scanned)
+             VALUES (?1, ?2, 'node', ?3);",
+            rusqlite::params![root_str, fs.device_hex, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Query how many `--apply` runs have already been executed for `project_id`.
+    pub fn get_apply_count(&self, project_id: i64) -> Result<u64> {
+        let cnt: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT apply_count FROM project_apply_runs WHERE project_id = ?1;",
+                [project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(cnt.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Increment the `--apply` run counter for `project_id` and return the new count.
+    pub fn increment_apply_count(&self, project_id: i64) -> Result<u64> {
+        let now = unix_now_secs() as i64;
+        self.conn.execute(
+            "INSERT INTO project_apply_runs (project_id, apply_count, last_applied_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET
+                 apply_count = project_apply_runs.apply_count + 1,
+                 last_applied_at = excluded.last_applied_at;",
+            rusqlite::params![project_id, now],
+        )?;
+        self.get_apply_count(project_id)
+    }
+
+    /// Record a blob, optional npm provenance, and a `project_links` entry atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dedupe_link(
+        &self,
+        project_id: i64,
+        rel_path: &str,
+        blob_id: &str,
+        device_hex: &str,
+        size: u64,
+        refcount: u64,
+        provenance: Option<(&str, &str, &str, &str)>,
+    ) -> Result<()> {
+        let now = unix_now_secs() as i64;
+        let lower = blob_id.to_ascii_lowercase();
+        self.conn.execute(
+            "INSERT INTO blobs (sha256, device_hex, size, refcount, created_at, last_verified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(sha256) DO UPDATE SET
+                 refcount = excluded.refcount,
+                 last_verified = excluded.last_verified;",
+            rusqlite::params![lower, device_hex, size as i64, refcount as i64, now],
+        )?;
+
+        if let Some((ecosystem, pkg, ver, inner)) = provenance {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO blob_origins (sha256, ecosystem, package_name, version, inner_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5);",
+                rusqlite::params![lower, ecosystem, pkg, ver, inner],
+            )?;
+        }
+
+        self.conn.execute(
+            "INSERT INTO project_links (project_id, rel_path, sha256, size, linked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_id, rel_path) DO UPDATE SET
+                 sha256 = excluded.sha256,
+                 size = excluded.size,
+                 linked_at = excluded.linked_at;",
+            rusqlite::params![project_id, rel_path, lower, size as i64, now],
+        )?;
+        Ok(())
+    }
+
+    /// Record an operation lifecycle entry in `operations`.
+    pub fn record_operation(
+        &self,
+        op_id: &str,
+        kind: &str,
+        status: &str,
+        started_at: u64,
+        finished_at: Option<u64>,
+        stats_json: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO operations (id, kind, status, started_at, finished_at, stats_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 status = excluded.status,
+                 finished_at = excluded.finished_at,
+                 stats_json = excluded.stats_json;",
+            rusqlite::params![
+                op_id,
+                kind,
+                status,
+                started_at as i64,
+                finished_at.map(|v| v as i64),
+                stats_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load all `project_links` optionally filtered by `project_id` or `project_root`.
+    pub fn load_project_links(&self, project_filter: Option<&str>) -> Result<Vec<ProjectLinkRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pl.project_id, p.root_path, pl.rel_path, pl.sha256, pl.size, pl.linked_at
+             FROM project_links pl
+             JOIN projects p ON p.id = pl.project_id
+             ORDER BY p.root_path ASC, pl.rel_path ASC;",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProjectLinkRow {
+                project_id: r.get(0)?,
+                project_root: PathBuf::from(r.get::<_, String>(1)?),
+                rel_path: r.get(2)?,
+                blob_id: r.get(3)?,
+                size: r.get::<_, i64>(4)?.max(0) as u64,
+                linked_at: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let item = r?;
+            if let Some(f) = project_filter {
+                let id_str = item.project_id.to_string();
+                let root_str = item.project_root.to_string_lossy();
+                if id_str != f && !root_str.eq_ignore_ascii_case(f) {
+                    continue;
+                }
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// Load recorded `blob_origins` for `blob_id`.
+    pub fn load_blob_origins(&self, blob_id: &str) -> Result<Vec<BlobOriginRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sha256, ecosystem, package_name, version, inner_path
+             FROM blob_origins
+             WHERE sha256 = ?1;",
+        )?;
+        let rows = stmt.query_map([blob_id.to_ascii_lowercase()], |r| {
+            Ok(BlobOriginRow {
+                sha256: r.get(0)?,
+                ecosystem: r.get(1)?,
+                package_name: r.get(2)?,
+                version: r.get(3)?,
+                inner_path: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Remove a `project_links` row and decrement the blob refcount after undo.
+    pub fn remove_project_link_and_decrement(
+        &self,
+        project_root: &Path,
+        rel_path: &str,
+        blob_id: &str,
+    ) -> Result<()> {
+        let root_str = project_root.to_string_lossy().to_string();
+        if let Some(pid) = self
+            .conn
+            .query_row(
+                "SELECT id FROM projects WHERE root_path = ?1;",
+                [&root_str],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            self.conn.execute(
+                "DELETE FROM project_links WHERE project_id = ?1 AND rel_path = ?2;",
+                rusqlite::params![pid, rel_path],
+            )?;
+        }
+        self.conn.execute(
+            "UPDATE blobs SET refcount = MAX(0, refcount - 1) WHERE sha256 = ?1;",
+            [blob_id.to_ascii_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    /// Persist a prune manifest row BEFORE quarantine rename occurs.
+    pub fn insert_prune_manifest(
+        &self,
+        project_id: i64,
+        created_at: u64,
+        manifest_json: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO prune_manifests (project_id, created_at, restored_at, manifest_json)
+             VALUES (?1, ?2, NULL, ?3);",
+            rusqlite::params![project_id, created_at as i64, manifest_json],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn load_latest_unrestored_manifest(&self, project_root: &Path) -> Result<Option<String>> {
+        let root_str = project_root.to_string_lossy().to_string();
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pm.manifest_json
+                 FROM prune_manifests pm
+                 JOIN projects p ON p.id = pm.project_id
+                 WHERE p.root_path = ?1 AND pm.restored_at IS NULL
+                 ORDER BY pm.id DESC LIMIT 1;",
+                [&root_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw)
+    }
+
+    pub fn project_has_pending_manifest(&self, project_id: i64) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM prune_manifests WHERE project_id = ?1 AND restored_at IS NULL;",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn mark_manifest_restored(&self, project_id: i64, restored_at: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE prune_manifests SET restored_at = ?2 WHERE project_id = ?1 AND restored_at IS NULL;",
+            rusqlite::params![project_id, restored_at as i64],
+        )?;
+        self.conn.execute(
+            "UPDATE quarantine SET restored_at = ?2 WHERE project_id = ?1 AND restored_at IS NULL;",
+            rusqlite::params![project_id, restored_at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_quarantine_row(
+        &self,
+        project_id: i64,
+        original_path: &Path,
+        quarantine_path: &Path,
+        bytes: u64,
+        created_at: u64,
+        expires_at: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO quarantine (project_id, original_path, quarantine_path, bytes, created_at, expires_at, restored_at, purged_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL);",
+            rusqlite::params![
+                project_id,
+                original_path.to_string_lossy().to_string(),
+                quarantine_path.to_string_lossy().to_string(),
+                bytes as i64,
+                created_at as i64,
+                expires_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_expired_quarantine_rows(&self, now_secs: u64) -> Result<Vec<QuarantineDbRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, original_path, quarantine_path, bytes, expires_at
+             FROM quarantine
+             WHERE purged_at IS NULL AND restored_at IS NULL AND expires_at <= ?1;",
+        )?;
+        let rows = stmt.query_map([now_secs as i64], |r| {
+            Ok(QuarantineDbRow {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                original_path: PathBuf::from(r.get::<_, String>(2)?),
+                quarantine_path: PathBuf::from(r.get::<_, String>(3)?),
+                bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                expires_at: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_quarantine_row_purged(&self, id: i64, purged_at: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE quarantine SET purged_at = ?2 WHERE id = ?1;",
+            rusqlite::params![id, purged_at as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_project_hibernated(
+        &self,
+        project_id: i64,
+        hibernated_at: u64,
+        manifest_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO project_hibernation (project_id, hibernated_at, manifest_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+                 hibernated_at = excluded.hibernated_at,
+                 manifest_id = excluded.manifest_id;",
+            rusqlite::params![project_id, hibernated_at as i64, manifest_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_project_hibernation(&self, project_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM project_hibernation WHERE project_id = ?1;",
+            [project_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_env_change(
+        &self,
+        kind: &str,
+        target_path: &Path,
+        key: &str,
+        old_value: Option<&str>,
+        new_value: Option<&str>,
+        created_at: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO env_changes (kind, target_path, key, old_value, new_value, created_at, reverted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL);",
+            rusqlite::params![
+                kind,
+                target_path.to_string_lossy().to_string(),
+                key,
+                old_value,
+                new_value,
+                created_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_unreverted_env_changes(&self) -> Result<Vec<EnvChangeDbRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, target_path, key, old_value, new_value
+             FROM env_changes
+             WHERE reverted_at IS NULL
+             ORDER BY id ASC;",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(EnvChangeDbRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                target_path: r.get(2)?,
+                key: r.get(3)?,
+                old_value: r.get(4)?,
+                new_value: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn mark_env_change_reverted(&self, id: i64, reverted_at: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE env_changes SET reverted_at = ?2 WHERE id = ?1;",
+            rusqlite::params![id, reverted_at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Record a daily digest notification timestamp so at most one digest fires per day.
+    pub fn last_notification_at(&self, kind: &str) -> Result<Option<u64>> {
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(sent_at) FROM daemon_notifications WHERE kind = ?1;",
+                [kind],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts.map(|v| v.max(0) as u64))
+    }
+
+    pub fn record_notification(&self, kind: &str, sent_at: u64, summary: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO daemon_notifications (kind, sent_at, summary) VALUES (?1, ?2, ?3);",
+            rusqlite::params![kind, sent_at as i64, summary],
+        )?;
+        Ok(())
     }
 
     /// Load all previously known project roots under `scan_root` and the latest
@@ -647,5 +1202,41 @@ CREATE TABLE IF NOT EXISTS hash_cache (
     blake3 TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (fs_id, inode)
+);
+";
+
+/// Schema v3 — additive shard tracking + per-project `--apply` run counter.
+const MIGRATION_V3_SQL: &str = "
+CREATE TABLE IF NOT EXISTS store_shards (
+    sha256 TEXT NOT NULL,
+    shard_index INTEGER NOT NULL,
+    shard_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (sha256, shard_index),
+    FOREIGN KEY (sha256) REFERENCES blobs(sha256) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_apply_runs (
+    project_id INTEGER PRIMARY KEY,
+    apply_count INTEGER NOT NULL DEFAULT 0,
+    last_applied_at INTEGER NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+";
+
+/// Schema v4 — hibernation status + daily digest notification deduplication.
+const MIGRATION_V4_SQL: &str = "
+CREATE TABLE IF NOT EXISTS project_hibernation (
+    project_id INTEGER PRIMARY KEY,
+    hibernated_at INTEGER NOT NULL,
+    manifest_id TEXT NOT NULL,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS daemon_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    summary TEXT NOT NULL
 );
 ";

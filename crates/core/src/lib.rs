@@ -6,15 +6,25 @@
 
 #![deny(unsafe_code)]
 
+pub mod cache;
 pub mod config;
 pub mod db;
+pub mod dedupe;
+pub mod duplicates;
+pub mod env_setup;
 pub mod error;
 pub mod fs_identity;
 pub mod hasher;
-pub mod journal;
 pub mod lock;
 pub mod long_path;
-pub mod planner;
+pub mod metrics;
+pub mod prune;
+pub mod repos;
 pub mod scanner;
+pub mod share;
 pub mod store;
 pub mod sys;
+pub mod untracked;
+
+pub use store::journal;
+pub use store::planner;
