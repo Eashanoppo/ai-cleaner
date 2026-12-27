@@ -1,0 +1,949 @@
+//! Isolated OS FFI boundary for AI-Cleaner.
+//!
+//! Safety Constitution S9: This is the ONLY module in the workspace permitted
+//! to invoke OS FFI (`unsafe`). Every `unsafe` block carries an explicit
+//! `// SAFETY:` comment documenting the exact memory, handle, and bounds
+//! invariants. All remaining modules enforce `#![forbid(unsafe_code)]`.
+
+#![allow(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Real OS-level volume/filesystem identity returned by `statfs` / `GetVolumeInformationW`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsFsIdentity {
+    /// Lowercase hex filesystem identifier (`volume_serial` + fs type on Windows;
+    /// `f_fsid` + optional btrfs `subvol_id` on Linux/macOS).
+    pub device_hex: String,
+    /// Filesystem name reported directly by the OS (`NTFS`, `ext4`, `btrfs`, `apfs`, ...).
+    pub fs_kind: String,
+    /// Btrfs subvolume tree ID when running on Linux btrfs, otherwise `None`.
+    pub btrfs_subvol_id: Option<u64>,
+}
+
+/// Persisted cursor for incremental scans (NTFS USN journal or mtime timestamp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IncrementalCursor {
+    NtfsUsn {
+        volume_root: String,
+        journal_id: u64,
+        next_usn: i64,
+    },
+    MtimeSweep {
+        last_scan_secs: u64,
+    },
+}
+
+/// Outcome of querying an OS incremental change journal.
+#[derive(Debug, Clone)]
+pub enum JournalQueryOutcome {
+    /// Journal read succeeded; `changed_paths` lists affected file/dir paths.
+    Changes {
+        changed_paths: Vec<PathBuf>,
+        next_cursor: IncrementalCursor,
+        overflowed: bool,
+    },
+    /// Journal is unavailable (e.g., non-NTFS volume or unelevated `ERROR_ACCESS_DENIED`).
+    Unavailable { reason: String },
+}
+
+/// Physical 512-byte block unit used by POSIX `st_blocks` (`sys/stat.h`).
+#[cfg(unix)]
+pub const POSIX_STAT_BLOCK_BYTES: u64 = 512;
+
+// ============================================================================
+// Windows implementation
+// ============================================================================
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::ffi::OsString;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE,
+        GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ExtendedFileIdType, FileIdType, FileStandardInfo,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
+        OpenFileById, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+        FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_QUERY_USN_JOURNAL,
+        FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_RECORD_V2,
+        USN_RECORD_V3,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    use crate::long_path::{strip_extended_prefix, to_extended_path};
+
+    /// USN journal output buffer size (64 KiB, matches standard Win32 USN page batching).
+    const USN_READ_BUFFER_BYTES: usize = 64 * 1024;
+    /// Default NTFS USN journal maximum size (32 MiB) when creating an absent journal.
+    const USN_DEFAULT_MAX_SIZE: u64 = 32 * 1024 * 1024;
+    /// Default NTFS USN journal allocation delta (4 MiB).
+    const USN_DEFAULT_ALLOC_DELTA: u64 = 4 * 1024 * 1024;
+    /// `VOLUME_NAME_DOS` flag (`0x0`) for `GetFinalPathNameByHandleW`.
+    const VOLUME_NAME_DOS_FLAG: u32 = 0;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned valid Win32 HANDLE checked non-null and non-invalid.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn ensure_trailing_slash(path: &Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if s.ends_with('\\') || s.ends_with('/') {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{s}\\"))
+        }
+    }
+
+    /// Query real volume serial number and filesystem type via `GetVolumeInformationW`.
+    pub fn query_fs_identity(path: &Path) -> Result<OsFsIdentity, String> {
+        let stripped = strip_extended_prefix(path);
+        let root = match stripped.components().next() {
+            Some(std::path::Component::Prefix(p)) => {
+                let mut root = PathBuf::from(p.as_os_str());
+                root.push("\\");
+                root
+            }
+            _ => ensure_trailing_slash(&stripped),
+        };
+        let wide_root = to_wide_null(root.as_os_str());
+
+        let mut vol_name = [0u16; (MAX_PATH as usize) + 1];
+        let mut fs_name = [0u16; (MAX_PATH as usize) + 1];
+        let mut serial: u32 = 0;
+        let mut max_comp: u32 = 0;
+        let mut flags: u32 = 0;
+
+        // SAFETY: `wide_root` is null-terminated UTF-16; output buffers are valid writable
+        // stack arrays whose exact element counts are passed in `nVolumeNameSize` / `nFileSystemNameSize`.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                vol_name.as_mut_ptr(),
+                vol_name.len() as u32,
+                &mut serial,
+                &mut max_comp,
+                &mut flags,
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's last error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "GetVolumeInformationW failed for {}: win32 error {err}",
+                root.display()
+            ));
+        }
+
+        let fs_len = fs_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fs_name.len());
+        let fs_kind = OsString::from_wide(&fs_name[..fs_len])
+            .to_string_lossy()
+            .to_string();
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&serial.to_le_bytes());
+        hasher.update(b"\0");
+        hasher.update(fs_kind.to_ascii_lowercase().as_bytes());
+        let device_hex = format!("{:08x}-{}", serial, &hasher.finalize().to_hex()[..8]);
+
+        Ok(OsFsIdentity {
+            device_hex,
+            fs_kind,
+            btrfs_subvol_id: None,
+        })
+    }
+
+    /// Query actual NTFS/ReFS `AllocationSize` without following symlinks/reparse points.
+    pub fn query_allocated_bytes(path: &Path) -> Option<u64> {
+        let ext = to_extended_path(path);
+        let wide = to_wide_null(ext.as_os_str());
+        // SAFETY: `wide` is null-terminated UTF-16; opens attributes-only handle without following reparse points.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut info: FILE_STANDARD_INFO = unsafe {
+            // SAFETY: `FILE_STANDARD_INFO` is a plain C POD struct where all-zero is valid.
+            zeroed()
+        };
+        // SAFETY: `handle` is open and valid; `info` points to `size_of::<FILE_STANDARD_INFO>()` writable bytes.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(info.AllocationSize.max(0) as u64)
+        }
+    }
+
+    /// Return `true` when the current Windows process token has elevated privileges.
+    pub fn is_process_elevated() -> bool {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` is a valid out pointer.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 {
+            return false;
+        }
+        let _guard = HandleGuard(token);
+
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        // SAFETY: `token` is a valid `TOKEN_QUERY` handle; `elevation` is writable for `size_of::<TOKEN_ELEVATION>()`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    /// Query Windows registry `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`.
+    pub fn are_long_paths_enabled() -> Option<bool> {
+        let subkey: Vec<u16> = "SYSTEM\\CurrentControlSet\\Control\\FileSystem\0"
+            .encode_utf16()
+            .collect();
+        let value_name: Vec<u16> = "LongPathsEnabled\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        // SAFETY: `subkey` is null-terminated UTF-16; `hkey` receives the opened key handle.
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return None;
+        }
+
+        let mut data: u32 = 0;
+        let mut data_size: u32 = size_of::<u32>() as u32;
+        let mut reg_type: u32 = 0;
+        // SAFETY: `hkey` is open; `data` points to 4 writable bytes and `data_size` specifies 4.
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                (&mut data as *mut u32).cast(),
+                &mut data_size,
+            )
+        };
+        // SAFETY: `hkey` was successfully opened by `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if qrc == 0 {
+            Some(data == 1)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Read or initialize the NTFS USN journal for the volume containing `root_path`.
+    ///
+    /// Degrades gracefully with `JournalQueryOutcome::Unavailable` if the
+    /// volume is not NTFS or if the current unelevated process receives `ERROR_ACCESS_DENIED`.
+    pub fn read_incremental_journal(
+        root_path: &Path,
+        previous: Option<&IncrementalCursor>,
+    ) -> JournalQueryOutcome {
+        let stripped = strip_extended_prefix(root_path);
+        let drive_prefix = match stripped.components().next() {
+            Some(std::path::Component::Prefix(p)) => {
+                let s = p.as_os_str().to_string_lossy();
+                if s.len() == 2 && s.ends_with(':') {
+                    s.into_owned()
+                } else {
+                    return JournalQueryOutcome::Unavailable {
+                        reason: format!("USN journal requires a local drive letter root, got '{s}'"),
+                    };
+                }
+            }
+            _ => {
+                return JournalQueryOutcome::Unavailable {
+                    reason: format!(
+                        "could not resolve drive letter for {}",
+                        stripped.display()
+                    ),
+                }
+            }
+        };
+
+        let volume_device = format!(r"\\.\{drive_prefix}");
+        let wide_vol: Vec<u16> = volume_device.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // SAFETY: `wide_vol` is null-terminated `\\.\X:`; opened read-only for FSCTL journal queries.
+        let vol_handle = unsafe {
+            CreateFileW(
+                wide_vol.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+
+        if vol_handle == INVALID_HANDLE_VALUE {
+            // SAFETY: reads thread-local last error from failed `CreateFileW`.
+            let err = unsafe { GetLastError() };
+            let detail = if err == ERROR_ACCESS_DENIED {
+                "NTFS USN journal requires administrator elevation (ERROR_ACCESS_DENIED); falling back to full walk".to_string()
+            } else {
+                format!("failed to open volume {volume_device} (win32 error {err}); falling back to full walk")
+            };
+            return JournalQueryOutcome::Unavailable { reason: detail };
+        }
+        let _vol_guard = HandleGuard(vol_handle);
+
+        let mut journal_data: USN_JOURNAL_DATA_V0 = unsafe {
+            // SAFETY: POD struct zero-initialized before DeviceIoControl output.
+            zeroed()
+        };
+        let mut bytes_returned: u32 = 0;
+
+        // SAFETY: `vol_handle` is valid; `journal_data` receives `USN_JOURNAL_DATA_V0`.
+        let mut queried = unsafe {
+            DeviceIoControl(
+                vol_handle,
+                FSCTL_QUERY_USN_JOURNAL,
+                std::ptr::null(),
+                0,
+                (&mut journal_data as *mut USN_JOURNAL_DATA_V0).cast(),
+                size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+
+        if queried == 0 {
+            // SAFETY: reads error from failed `DeviceIoControl`.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_JOURNAL_NOT_ACTIVE {
+                let create_data = CREATE_USN_JOURNAL_DATA {
+                    MaximumSize: USN_DEFAULT_MAX_SIZE,
+                    AllocationDelta: USN_DEFAULT_ALLOC_DELTA,
+                };
+                let mut ignored: u32 = 0;
+                // SAFETY: `vol_handle` is valid; `create_data` is valid input struct.
+                let created = unsafe {
+                    DeviceIoControl(
+                        vol_handle,
+                        FSCTL_CREATE_USN_JOURNAL,
+                        (&create_data as *const CREATE_USN_JOURNAL_DATA).cast(),
+                        size_of::<CREATE_USN_JOURNAL_DATA>() as u32,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut ignored,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if created == 0 {
+                    // SAFETY: reads error from failed `FSCTL_CREATE_USN_JOURNAL`.
+                    let cerr = unsafe { GetLastError() };
+                    return JournalQueryOutcome::Unavailable {
+                        reason: format!(
+                            "USN journal inactive on {volume_device} and FSCTL_CREATE_USN_JOURNAL failed (win32 error {cerr}); falling back to full walk"
+                        ),
+                    };
+                }
+                // SAFETY: retry query after journal creation.
+                queried = unsafe {
+                    DeviceIoControl(
+                        vol_handle,
+                        FSCTL_QUERY_USN_JOURNAL,
+                        std::ptr::null(),
+                        0,
+                        (&mut journal_data as *mut USN_JOURNAL_DATA_V0).cast(),
+                        size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                        &mut bytes_returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+            } else {
+                return JournalQueryOutcome::Unavailable {
+                    reason: format!(
+                        "FSCTL_QUERY_USN_JOURNAL failed on {volume_device} (win32 error {err}); falling back to full walk"
+                    ),
+                };
+            }
+        }
+
+        if queried == 0 {
+            return JournalQueryOutcome::Unavailable {
+                reason: format!("unable to query USN journal on {volume_device}; falling back to full walk"),
+            };
+        }
+
+        let start_usn = match previous {
+            Some(IncrementalCursor::NtfsUsn {
+                journal_id,
+                next_usn,
+                ..
+            }) if *journal_id == journal_data.UsnJournalID
+                && *next_usn >= journal_data.LowestValidUsn =>
+            {
+                *next_usn
+            }
+            Some(IncrementalCursor::NtfsUsn { .. }) => {
+                // Journal ID changed or cursor fell behind LowestValidUsn -> must full-walk to resync.
+                return JournalQueryOutcome::Unavailable {
+                    reason: format!(
+                        "NTFS USN cursor on {volume_device} expired or journal rotated; running full walk to resync cursor"
+                    ),
+                };
+            }
+            _ => {
+                // First run: record current NextUsn cursor after a baseline full walk.
+                return JournalQueryOutcome::Unavailable {
+                    reason: format!(
+                        "no prior USN cursor for {volume_device}; running baseline full walk and saving NextUsn={}",
+                        journal_data.NextUsn
+                    ),
+                };
+            }
+        };
+
+        let mut read_req = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: start_usn,
+            ReasonMask: u32::MAX,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: journal_data.UsnJournalID,
+        };
+
+        let mut buf = vec![0u8; USN_READ_BUFFER_BYTES];
+        let mut changed_paths = Vec::new();
+
+        loop {
+            let mut returned: u32 = 0;
+            // SAFETY: `vol_handle` is valid; `read_req` is valid input; `buf` provides `USN_READ_BUFFER_BYTES` writable bytes.
+            let ok = unsafe {
+                DeviceIoControl(
+                    vol_handle,
+                    FSCTL_READ_USN_JOURNAL,
+                    (&read_req as *const READ_USN_JOURNAL_DATA_V0).cast(),
+                    size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+
+            if ok == 0 {
+                // SAFETY: reads error from failed `FSCTL_READ_USN_JOURNAL`.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_HANDLE_EOF {
+                    break;
+                }
+                return JournalQueryOutcome::Unavailable {
+                    reason: format!(
+                        "FSCTL_READ_USN_JOURNAL failed on {volume_device} (win32 error {err}); falling back to full walk"
+                    ),
+                };
+            }
+
+            let ret_len = returned as usize;
+            if ret_len <= size_of::<i64>() {
+                break;
+            }
+
+            // First 8 bytes of output buffer are the next USN to continue from.
+            // SAFETY: `ret_len > 8` checked immediately above, so `buf[..8]` is in-bounds.
+            let next_usn = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<i64>()) };
+            let mut offset = size_of::<i64>();
+
+            while offset + size_of::<u32>() + size_of::<u16>() * 2 <= ret_len {
+                // SAFETY: offset + 8 <= ret_len verified; `read_unaligned` handles arbitrary record alignment.
+                let record_len = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<u32>()) as usize
+                };
+                if record_len == 0 || offset + record_len > ret_len {
+                    break;
+                }
+                // SAFETY: offset + 6 <= ret_len verified.
+                let major_ver = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(offset + size_of::<u32>()).cast::<u16>(),
+                    )
+                };
+
+                if major_ver == 2 && record_len >= size_of::<USN_RECORD_V2>() {
+                    // SAFETY: `record_len >= size_of::<USN_RECORD_V2>()` and `offset + record_len <= ret_len`.
+                    let rec = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<USN_RECORD_V2>())
+                    };
+                    if let Some(resolved) =
+                        resolve_usn_v2_path(vol_handle, &rec, &buf[offset..offset + record_len])
+                    {
+                        changed_paths.push(resolved);
+                    }
+                } else if major_ver == 3 && record_len >= size_of::<USN_RECORD_V3>() {
+                    // SAFETY: `record_len >= size_of::<USN_RECORD_V3>()` and `offset + record_len <= ret_len`.
+                    let rec = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<USN_RECORD_V3>())
+                    };
+                    if let Some(resolved) =
+                        resolve_usn_v3_path(vol_handle, &rec, &buf[offset..offset + record_len])
+                    {
+                        changed_paths.push(resolved);
+                    }
+                }
+
+                offset += record_len;
+            }
+
+            if next_usn <= read_req.StartUsn {
+                break;
+            }
+            read_req.StartUsn = next_usn;
+        }
+
+        JournalQueryOutcome::Changes {
+            changed_paths,
+            next_cursor: IncrementalCursor::NtfsUsn {
+                volume_root: drive_prefix,
+                journal_id: journal_data.UsnJournalID,
+                next_usn: read_req.StartUsn,
+            },
+            overflowed: false,
+        }
+    }
+
+    /// Capture a baseline NTFS USN cursor without needing historical records.
+    pub fn snapshot_baseline_cursor(root_path: &Path) -> Option<IncrementalCursor> {
+        let stripped = strip_extended_prefix(root_path);
+        let drive_prefix = match stripped.components().next() {
+            Some(std::path::Component::Prefix(p)) => {
+                let s = p.as_os_str().to_string_lossy();
+                if s.len() == 2 && s.ends_with(':') {
+                    s.into_owned()
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let volume_device = format!(r"\\.\{drive_prefix}");
+        let wide_vol: Vec<u16> = volume_device.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide_vol` is null-terminated `\\.\X:`.
+        let vol_handle = unsafe {
+            CreateFileW(
+                wide_vol.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if vol_handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _guard = HandleGuard(vol_handle);
+        let mut journal_data: USN_JOURNAL_DATA_V0 = unsafe {
+            // SAFETY: zero-initialized POD struct.
+            zeroed()
+        };
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `vol_handle` is valid; `journal_data` receives `USN_JOURNAL_DATA_V0`.
+        let ok = unsafe {
+            DeviceIoControl(
+                vol_handle,
+                FSCTL_QUERY_USN_JOURNAL,
+                std::ptr::null(),
+                0,
+                (&mut journal_data as *mut USN_JOURNAL_DATA_V0).cast(),
+                size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(IncrementalCursor::NtfsUsn {
+                volume_root: drive_prefix,
+                journal_id: journal_data.UsnJournalID,
+                next_usn: journal_data.NextUsn,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn resolve_usn_v2_path(
+        vol_handle: HANDLE,
+        rec: &USN_RECORD_V2,
+        raw_rec: &[u8],
+    ) -> Option<PathBuf> {
+        let name = extract_utf16_name(raw_rec, rec.FileNameOffset as usize, rec.FileNameLength as usize)?;
+        let desc = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                FileId: rec.ParentFileReferenceNumber as i64,
+            },
+        };
+        resolve_parent_plus_name(vol_handle, &desc, &name)
+    }
+
+    fn resolve_usn_v3_path(
+        vol_handle: HANDLE,
+        rec: &USN_RECORD_V3,
+        raw_rec: &[u8],
+    ) -> Option<PathBuf> {
+        let name = extract_utf16_name(raw_rec, rec.FileNameOffset as usize, rec.FileNameLength as usize)?;
+        let desc = FILE_ID_DESCRIPTOR {
+            dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: ExtendedFileIdType,
+            Anonymous: FILE_ID_DESCRIPTOR_0 {
+                ExtendedFileId: rec.ParentFileReferenceNumber,
+            },
+        };
+        resolve_parent_plus_name(vol_handle, &desc, &name)
+    }
+
+    fn extract_utf16_name(raw_rec: &[u8], offset: usize, byte_len: usize) -> Option<OsString> {
+        if offset.checked_add(byte_len)? > raw_rec.len() || !byte_len.is_multiple_of(2) {
+            return None;
+        }
+        let slice = &raw_rec[offset..offset + byte_len];
+        let u16s: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Some(OsString::from_wide(&u16s))
+    }
+
+    fn resolve_parent_plus_name(
+        vol_handle: HANDLE,
+        parent_desc: &FILE_ID_DESCRIPTOR,
+        child_name: &OsString,
+    ) -> Option<PathBuf> {
+        // SAFETY: `vol_handle` and `parent_desc` are valid; opens parent dir handle without following reparse points.
+        let parent_h = unsafe {
+            OpenFileById(
+                vol_handle,
+                parent_desc,
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            )
+        };
+        if parent_h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let _guard = HandleGuard(parent_h);
+
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `parent_h` is valid; `buf` is writable for `buf.len()` UTF-16 elements.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(parent_h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS_FLAG)
+        };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+        let parent_path = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+        Some(strip_extended_prefix(&parent_path).join(child_name))
+    }
+}
+
+// ============================================================================
+// Unix implementation (Linux + macOS)
+// ============================================================================
+#[cfg(unix)]
+mod imp {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    pub fn query_fs_identity(path: &Path) -> Result<OsFsIdentity, String> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| format!("interior NUL in path {}: {e}", path.display()))?;
+
+        // SAFETY: `statfs` is initialized to zero and populated by POSIX/BSD/Linux `libc::statfs`.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `st` is valid writable memory.
+        let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(format!(
+                "statfs failed for {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let (fs_kind, btrfs_subvol_id) = decode_unix_fs(&st, path);
+        let mut hasher = blake3::Hasher::new();
+        // SAFETY: `st.f_fsid` is a plain C struct of integers returned by `statfs`.
+        let fsid_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                (&st.f_fsid as *const libc::fsid_t).cast::<u8>(),
+                std::mem::size_of::<libc::fsid_t>(),
+            )
+        };
+        hasher.update(fsid_bytes);
+        hasher.update(b"\0");
+        hasher.update(fs_kind.as_bytes());
+        if let Some(subvol) = btrfs_subvol_id {
+            hasher.update(b"\0btrfs:");
+            hasher.update(&subvol.to_le_bytes());
+        }
+        let device_hex = hasher.finalize().to_hex()[..16].to_string();
+
+        Ok(OsFsIdentity {
+            device_hex,
+            fs_kind,
+            btrfs_subvol_id,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn decode_unix_fs(st: &libc::statfs, path: &Path) -> (String, Option<u64>) {
+        // Linux `statfs.f_type` magic constants from `<linux/magic.h>`.
+        const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+        const EXT4_SUPER_MAGIC: i64 = 0xEF53;
+        const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+        const NFS_SUPER_MAGIC: i64 = 0x6969;
+        const SMB_SUPER_MAGIC: i64 = 0x517B;
+        const SMB2_MAGIC_NUMBER: i64 = 0xFE53_4D42_u32 as i64;
+        const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
+        const V9FS_MAGIC: i64 = 0x0102_1997;
+        const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+        const ZFS_SUPER_MAGIC: i64 = 0x2FC1_2FC1;
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+
+        let ftype = st.f_type as i64;
+        let name = match ftype {
+            BTRFS_SUPER_MAGIC => "btrfs".to_string(),
+            EXT4_SUPER_MAGIC => "ext4".to_string(),
+            XFS_SUPER_MAGIC => "xfs".to_string(),
+            NFS_SUPER_MAGIC => "nfs".to_string(),
+            SMB_SUPER_MAGIC | SMB2_MAGIC_NUMBER => "smb".to_string(),
+            OVERLAYFS_SUPER_MAGIC => "overlayfs".to_string(),
+            V9FS_MAGIC => "9p".to_string(),
+            FUSE_SUPER_MAGIC => "fuse".to_string(),
+            ZFS_SUPER_MAGIC => "zfs".to_string(),
+            TMPFS_MAGIC => "tmpfs".to_string(),
+            other => format!("linux-0x{other:x}"),
+        };
+
+        let subvol = if ftype == BTRFS_SUPER_MAGIC {
+            query_btrfs_subvol_id(path)
+        } else {
+            None
+        };
+        (name, subvol)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_btrfs_subvol_id(path: &Path) -> Option<u64> {
+        use std::os::unix::io::AsRawFd;
+
+        // `BTRFS_IOC_GET_SUBVOL_INFO` (`_IOR(0x94, 60, struct btrfs_ioctl_get_subvol_info_args)` = 0x8200_943c
+        // / `FS_IOC_GET_SUBVOL_INFO` = 0x8020_943c or 512-byte struct depending on kernel header).
+        // `btrfs_ioctl_get_subvol_info_args` is 512 bytes with `treeid: u64` at offset 0.
+        const FS_IOC_GET_SUBVOL_INFO: libc::Ioctl = 0x8200_943c_u32 as libc::Ioctl;
+
+        #[repr(C)]
+        struct BtrfsSubvolInfoArgs {
+            treeid: u64,
+            _rest: [u8; 504],
+        }
+
+        let file = std::fs::File::open(path).ok()?;
+        let mut args = BtrfsSubvolInfoArgs {
+            treeid: 0,
+            _rest: [0u8; 504],
+        };
+        // SAFETY: `file` is a valid open fd on btrfs; `args` matches the 512-byte kernel `btrfs_ioctl_get_subvol_info_args` layout.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_GET_SUBVOL_INFO, &mut args) };
+        if rc == 0 && args.treeid != 0 {
+            Some(args.treeid)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn decode_unix_fs(st: &libc::statfs, _path: &Path) -> (String, Option<u64>) {
+        // SAFETY: `st.f_fstypename` is a NUL-terminated `[c_char; 16]` on macOS.
+        let cstr = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
+        (cstr.to_string_lossy().to_string(), None)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn decode_unix_fs(_st: &libc::statfs, _path: &Path) -> (String, Option<u64>) {
+        ("unix-fs".to_string(), None)
+    }
+
+    pub fn query_allocated_bytes(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        Some(meta.blocks().saturating_mul(POSIX_STAT_BLOCK_BYTES))
+    }
+
+    pub fn is_process_elevated() -> bool {
+        // SAFETY: `geteuid()` is a trivial thread-safe POSIX syscall with no pointer arguments.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn read_inotify_limit() -> Option<u64> {
+        let text = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok()?;
+        text.trim().parse::<u64>().ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_inotify_limit() -> Option<u64> {
+        None
+    }
+
+    pub fn read_incremental_journal(
+        _root_path: &Path,
+        previous: Option<&IncrementalCursor>,
+    ) -> JournalQueryOutcome {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(limit) = read_inotify_limit() {
+                if previous.is_none() {
+                    return JournalQueryOutcome::Unavailable {
+                        reason: format!(
+                            "no persistent inotify cursor for offline scan (fs.inotify.max_user_watches={limit}); running full walk"
+                        ),
+                    };
+                }
+            }
+        }
+        let _ = previous;
+        JournalQueryOutcome::Unavailable {
+            reason: "offline incremental journal requires a running watcher daemon on Unix; falling back to full walk".to_string(),
+        }
+    }
+
+    pub fn snapshot_baseline_cursor(_root_path: &Path) -> Option<IncrementalCursor> {
+        Some(IncrementalCursor::MtimeSweep {
+            last_scan_secs: crate::lock::unix_now_secs(),
+        })
+    }
+}
+
+/// Query real OS filesystem identity for `path`.
+pub fn query_os_fs_identity(path: &Path) -> Result<OsFsIdentity, String> {
+    imp::query_fs_identity(path)
+}
+
+/// Query true allocated disk bytes (`AllocationSize` on Windows, `st_blocks * 512` on Unix)
+/// without following symlinks.
+pub fn query_allocated_bytes(path: &Path) -> Option<u64> {
+    imp::query_allocated_bytes(path)
+}
+
+/// Return `true` if the current process is elevated (Administrator on Windows, euid 0 on Unix).
+pub fn is_process_elevated() -> bool {
+    imp::is_process_elevated()
+}
+
+/// On Windows, check `HKLM\...\FileSystem\LongPathsEnabled`. Returns `None` on non-Windows.
+pub fn are_long_paths_enabled() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        imp::are_long_paths_enabled()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// On Linux, read `/proc/sys/fs/inotify/max_user_watches` without modifying it.
+pub fn read_inotify_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        imp::read_inotify_limit()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Query incremental OS change journal (NTFS USN on Windows; mtime/inotify fallback on Unix).
+pub fn read_incremental_journal(
+    root_path: &Path,
+    previous: Option<&IncrementalCursor>,
+) -> JournalQueryOutcome {
+    imp::read_incremental_journal(root_path, previous)
+}
+
+/// Capture an initial baseline incremental cursor after a full scan.
+pub fn snapshot_baseline_cursor(root_path: &Path) -> Option<IncrementalCursor> {
+    imp::snapshot_baseline_cursor(root_path)
+}
+
+/// Human-readable OS name & version reported live by `sysinfo`.
+pub fn os_long_version() -> String {
+    sysinfo::System::long_os_version()
+        .unwrap_or_else(|_| std::env::consts::OS.to_string())
+}

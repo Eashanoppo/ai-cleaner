@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/gui-bridge",
+    "crates/daemon",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+ai-cleaner-core = { path = "crates/core" }
+ai-cleaner-gui-bridge = { path = "crates/gui-bridge" }
+
+# Real published crates.io dependencies (versions verified against crates.io API)
+thiserror = "2.0.24"
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+blake3 = "1.8.9"
+jwalk = "0.9.0"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+directories = "6.0.0"
+fs2 = "0.4.3"
+file-id = "0.2.3"
+walkdir = "3.1.1"
+libc = "0.2.192"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+tempfile = "3.27.0"
+proptest = "1.12.0"
+gix = "0.91.0"
+octocrab = "0.55.6"
+sysinfo = "0.40.5"
+keyring = "4.2.0"
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = "0.30.2"
+toml = "1.2.3"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }

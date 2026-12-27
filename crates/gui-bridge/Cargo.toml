@@ -1,0 +1,12 @@
+[package]
+name = "ai-cleaner-gui-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ai-cleaner-core.workspace = true
