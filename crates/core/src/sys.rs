@@ -7,9 +7,27 @@
 
 #![allow(unsafe_code)]
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// Protocol of a real OS listening socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SocketProtocol {
+    Tcp,
+    Udp,
+}
+
+/// Real OS socket listener entry returned by `list_listening_sockets()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawSocketListener {
+    pub protocol: SocketProtocol,
+    pub local_ip: IpAddr,
+    pub port: u16,
+    pub pid: u32,
+}
 
 /// Real OS-level volume/filesystem identity returned by `statfs` / `GetVolumeInformationW`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,8 +84,15 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE,
-        GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+        FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
     };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID,
+        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
+        MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
@@ -90,7 +115,11 @@ mod imp {
         RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
         RM_PROCESS_INFO,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     use crate::long_path::{strip_extended_prefix, to_extended_path};
@@ -866,6 +895,313 @@ mod imp {
     pub fn try_reflink_file(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
         Ok(false)
     }
+
+    /// Enumerate live TCP LISTEN and UDP bound sockets via `GetExtendedTcpTable`
+    /// (`TCP_TABLE_OWNER_PID_LISTENER`) and `GetExtendedUdpTable` (`UDP_TABLE_OWNER_PID`)
+    /// across both IPv4 (`AF_INET`) and IPv6 (`AF_INET6`).
+    pub fn list_listening_sockets() -> Vec<RawSocketListener> {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let mut out = Vec::new();
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        const NO_ERROR: u32 = 0;
+
+        let mut size: u32 = 0;
+        // SAFETY: Query required buffer size with null pointer.
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if (rc == ERROR_INSUFFICIENT_BUFFER || rc == NO_ERROR) && size >= size_of::<u32>() as u32 {
+            let mut buf = vec![0u8; size as usize];
+            // SAFETY: `buf` is at least `size` writable bytes.
+            let rc2 = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                    AF_INET as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if rc2 == NO_ERROR && buf.len() >= size_of::<u32>() {
+                // SAFETY: First 4 bytes hold `dwNumEntries` in `MIB_TCPTABLE_OWNER_PID`.
+                let num = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+                let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let row_size = size_of::<MIB_TCPROW_OWNER_PID>();
+                for i in 0..num {
+                    let off = rows_offset + i * row_size;
+                    if off + row_size > buf.len() {
+                        break;
+                    }
+                    // SAFETY: Bounds verified immediately above.
+                    let row = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCPROW_OWNER_PID>())
+                    };
+                    let ip = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    out.push(RawSocketListener {
+                        protocol: SocketProtocol::Tcp,
+                        local_ip: ip,
+                        port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+        }
+
+        let mut size6: u32 = 0;
+        // SAFETY: Query required buffer size for IPv6 table.
+        let rc6 = unsafe {
+            GetExtendedTcpTable(
+                std::ptr::null_mut(),
+                &mut size6,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if (rc6 == ERROR_INSUFFICIENT_BUFFER || rc6 == NO_ERROR) && size6 >= size_of::<u32>() as u32 {
+            let mut buf = vec![0u8; size6 as usize];
+            // SAFETY: `buf` is sized for `size6` bytes.
+            let rc2 = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut size6,
+                    0,
+                    AF_INET6 as u32,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if rc2 == NO_ERROR && buf.len() >= size_of::<u32>() {
+                // SAFETY: First 4 bytes hold `dwNumEntries`.
+                let num = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+                let rows_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                let row_size = size_of::<MIB_TCP6ROW_OWNER_PID>();
+                for i in 0..num {
+                    let off = rows_offset + i * row_size;
+                    if off + row_size > buf.len() {
+                        break;
+                    }
+                    // SAFETY: Bounds verified immediately above.
+                    let row = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCP6ROW_OWNER_PID>())
+                    };
+                    let ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    out.push(RawSocketListener {
+                        protocol: SocketProtocol::Tcp,
+                        local_ip: ip,
+                        port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+        }
+
+        let mut usize4: u32 = 0;
+        // SAFETY: Query required buffer size for UDP IPv4 table.
+        let urc = unsafe {
+            GetExtendedUdpTable(
+                std::ptr::null_mut(),
+                &mut usize4,
+                0,
+                AF_INET as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if (urc == ERROR_INSUFFICIENT_BUFFER || urc == NO_ERROR) && usize4 >= size_of::<u32>() as u32 {
+            let mut buf = vec![0u8; usize4 as usize];
+            // SAFETY: `buf` is sized for `usize4` bytes.
+            let urc2 = unsafe {
+                GetExtendedUdpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut usize4,
+                    0,
+                    AF_INET as u32,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+            if urc2 == NO_ERROR && buf.len() >= size_of::<u32>() {
+                // SAFETY: First 4 bytes hold `dwNumEntries`.
+                let num = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+                let rows_offset = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+                let row_size = size_of::<MIB_UDPROW_OWNER_PID>();
+                for i in 0..num {
+                    let off = rows_offset + i * row_size;
+                    if off + row_size > buf.len() {
+                        break;
+                    }
+                    // SAFETY: Bounds verified immediately above.
+                    let row = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_UDPROW_OWNER_PID>())
+                    };
+                    let ip = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    out.push(RawSocketListener {
+                        protocol: SocketProtocol::Udp,
+                        local_ip: ip,
+                        port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+        }
+
+        let mut usize6: u32 = 0;
+        // SAFETY: Query required buffer size for UDP IPv6 table.
+        let urc6 = unsafe {
+            GetExtendedUdpTable(
+                std::ptr::null_mut(),
+                &mut usize6,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if (urc6 == ERROR_INSUFFICIENT_BUFFER || urc6 == NO_ERROR) && usize6 >= size_of::<u32>() as u32 {
+            let mut buf = vec![0u8; usize6 as usize];
+            // SAFETY: `buf` is sized for `usize6` bytes.
+            let urc2 = unsafe {
+                GetExtendedUdpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut usize6,
+                    0,
+                    AF_INET6 as u32,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+            if urc2 == NO_ERROR && buf.len() >= size_of::<u32>() {
+                // SAFETY: First 4 bytes hold `dwNumEntries`.
+                let num = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+                let rows_offset = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+                let row_size = size_of::<MIB_UDP6ROW_OWNER_PID>();
+                for i in 0..num {
+                    let off = rows_offset + i * row_size;
+                    if off + row_size > buf.len() {
+                        break;
+                    }
+                    // SAFETY: Bounds verified immediately above.
+                    let row = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_UDP6ROW_OWNER_PID>())
+                    };
+                    let ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
+                    let port = u16::from_be(row.dwLocalPort as u16);
+                    out.push(RawSocketListener {
+                        protocol: SocketProtocol::Udp,
+                        local_ip: ip,
+                        port,
+                        pid: row.dwOwningPid,
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Query real process start time (Unix seconds) via `GetProcessTimes` and full
+    /// executable path via `QueryFullProcessImageNameW`.
+    pub fn query_process_times_and_image(pid: u32) -> (Option<u64>, Option<PathBuf>) {
+        const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+
+        // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` for `pid`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return (None, None);
+        }
+        let _guard = HandleGuard(handle);
+
+        let mut creation: FILETIME = unsafe {
+            // SAFETY: POD zero initialization.
+            zeroed()
+        };
+        let mut exit_t: FILETIME = unsafe {
+            // SAFETY: POD zero initialization.
+            zeroed()
+        };
+        let mut kernel_t: FILETIME = unsafe {
+            // SAFETY: POD zero initialization.
+            zeroed()
+        };
+        let mut user_t: FILETIME = unsafe {
+            // SAFETY: POD zero initialization.
+            zeroed()
+        };
+
+        // SAFETY: `handle` is valid; pointers receive `FILETIME` values.
+        let ok_times = unsafe {
+            GetProcessTimes(
+                handle,
+                &mut creation,
+                &mut exit_t,
+                &mut kernel_t,
+                &mut user_t,
+            )
+        };
+        let start_unix = if ok_times != 0 {
+            let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            ticks
+                .checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS)
+                .map(|d| d / 10_000_000)
+        } else {
+            None
+        };
+
+        let mut buf = vec![0u16; 1024];
+        let mut len: u32 = buf.len() as u32;
+        // SAFETY: `handle` is valid; `buf` has `len` writable UTF-16 elements.
+        let ok_img = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        let image = if ok_img != 0 && len > 0 {
+            Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+        } else {
+            None
+        };
+
+        (start_unix, image)
+    }
+
+    pub fn terminate_process_graceful(pid: u32) -> std::io::Result<()> {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string()])
+            .output();
+        Ok(())
+    }
+
+    pub fn terminate_process_force(pid: u32) -> std::io::Result<()> {
+        // SAFETY: `OpenProcess` with `PROCESS_TERMINATE` on `pid`.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _guard = HandleGuard(handle);
+        // SAFETY: `handle` is an open `PROCESS_TERMINATE` handle.
+        let ok = unsafe { TerminateProcess(handle, 1) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 // ============================================================================
@@ -1098,6 +1434,193 @@ mod imp {
         }
     }
 
+    pub fn list_listening_sockets() -> Vec<RawSocketListener> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(list) = parse_linux_proc_net_listen() {
+                return list;
+            }
+            return parse_linux_ss_fallback();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return parse_macos_lsof_fallback();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Vec::new()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_linux_proc_net_listen() -> Option<Vec<RawSocketListener>> {
+        use std::collections::HashMap;
+        let tcp4 = std::fs::read_to_string("/proc/net/tcp").ok();
+        let tcp6 = std::fs::read_to_string("/proc/net/tcp6").ok();
+        if tcp4.is_none() && tcp6.is_none() {
+            return None;
+        }
+
+        let mut inode_to_pid: HashMap<u64, u32> = HashMap::new();
+        if let Ok(proc_entries) = std::fs::read_dir("/proc") {
+            for entry in proc_entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                    for fd in fds.flatten() {
+                        if let Ok(target) = std::fs::read_link(fd.path()) {
+                            let s = target.to_string_lossy();
+                            if let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                                if let Ok(ino) = inner.parse::<u64>() {
+                                    inode_to_pid.insert(ino, pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (content, is_v6) in [(tcp4, false), (tcp6, true)] {
+            let Some(text) = content else { continue; };
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 || cols[3] != "0A" {
+                    continue;
+                }
+                let Some((ip, port)) = parse_proc_net_addr(cols[1], is_v6) else {
+                    continue;
+                };
+                let Ok(inode) = cols[9].parse::<u64>() else {
+                    continue;
+                };
+                if let Some(&pid) = inode_to_pid.get(&inode) {
+                    out.push(RawSocketListener {
+                        protocol: SocketProtocol::Tcp,
+                        local_ip: ip,
+                        port,
+                        pid,
+                    });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_proc_net_addr(hex_addr_port: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let (addr_hex, port_hex) = hex_addr_port.split_once(':')?;
+        let port = u16::from_str_radix(port_hex, 16).ok()?;
+        if !is_v6 {
+            let raw = u32::from_str_radix(addr_hex, 16).ok()?;
+            Some((IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())), port))
+        } else if addr_hex.len() == 32 {
+            let mut bytes = [0u8; 16];
+            for i in 0..4 {
+                let word = u32::from_str_radix(&addr_hex[i * 8..(i + 1) * 8], 16).ok()?;
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            Some((IpAddr::V6(Ipv6Addr::from(bytes)), port))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_linux_ss_fallback() -> Vec<RawSocketListener> {
+        let Ok(out) = std::process::Command::new("ss").args(["-Hlptn"]).output() else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            if let Some((ip, port)) = parse_ip_port_str(cols[3]) {
+                if let Some(pid_pos) = line.find("pid=") {
+                    let rest = &line[pid_pos + 4..];
+                    let pid_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(pid) = pid_str.parse::<u32>() {
+                        results.push(RawSocketListener {
+                            protocol: SocketProtocol::Tcp,
+                            local_ip: ip,
+                            port,
+                            pid,
+                        });
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    #[cfg(target_os = "macos")]
+    fn parse_macos_lsof_fallback() -> Vec<RawSocketListener> {
+        let Ok(out) = std::process::Command::new("lsof")
+            .args(["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fpn"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        let mut cur_pid: Option<u32> = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(pid_s) = line.strip_prefix('p') {
+                cur_pid = pid_s.trim().parse::<u32>().ok();
+            } else if let Some(addr_s) = line.strip_prefix('n') {
+                if let (Some(pid), Some((ip, port))) = (cur_pid, parse_ip_port_str(addr_s.trim())) {
+                    results.push(RawSocketListener {
+                        protocol: SocketProtocol::Tcp,
+                        local_ip: ip,
+                        port,
+                        pid,
+                    });
+                }
+            }
+        }
+        results
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn parse_ip_port_str(s: &str) -> Option<(IpAddr, u16)> {
+        use std::net::Ipv4Addr;
+        let (host, port_s) = s.rsplit_once(':')?;
+        let port = port_s.parse::<u16>().ok()?;
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if clean_host == "*" {
+            return Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+        }
+        clean_host.parse::<IpAddr>().ok().map(|ip| (ip, port))
+    }
+
+    pub fn query_process_times_and_image(_pid: u32) -> (Option<u64>, Option<PathBuf>) {
+        (None, None)
+    }
+
+    pub fn terminate_process_graceful(pid: u32) -> std::io::Result<()> {
+        // SAFETY: `libc::kill` sends `SIGTERM` to target `pid`.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    pub fn terminate_process_force(pid: u32) -> std::io::Result<()> {
+        // SAFETY: `libc::kill` sends `SIGKILL` to target `pid`.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     pub fn is_process_elevated() -> bool {
         // SAFETY: `geteuid()` is a trivial thread-safe POSIX syscall with no pointer arguments.
         unsafe { libc::geteuid() == 0 }
@@ -1169,6 +1692,26 @@ pub fn find_open_handles_in_dir(dir: &Path) -> Vec<u32> {
 /// reflinked, `Ok(false)` when unsupported so caller falls back to hard link or copy.
 pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
     imp::try_reflink_file(src, dst)
+}
+
+/// Enumerate live OS listening sockets mapped to owning PIDs.
+pub fn list_listening_sockets() -> Vec<RawSocketListener> {
+    imp::list_listening_sockets()
+}
+
+/// Query real process creation time (Unix seconds) and full executable path.
+pub fn query_process_times_and_image(pid: u32) -> (Option<u64>, Option<PathBuf>) {
+    imp::query_process_times_and_image(pid)
+}
+
+/// Request graceful termination (`SIGTERM` on Unix, `taskkill /PID` without `/F` on Windows).
+pub fn terminate_process_graceful(pid: u32) -> std::io::Result<()> {
+    imp::terminate_process_graceful(pid)
+}
+
+/// Force-terminate a process after graceful timeout (`SIGKILL` / `TerminateProcess`).
+pub fn terminate_process_force(pid: u32) -> std::io::Result<()> {
+    imp::terminate_process_force(pid)
 }
 
 /// Return `true` if the current process is elevated (Administrator on Windows, euid 0 on Unix).

@@ -16,6 +16,7 @@ use ai_cleaner_core::fs_identity::{FilesystemInfo, LinkProbeOutcome};
 use ai_cleaner_core::hasher::HashSummary;
 use ai_cleaner_core::lock::LockStatus;
 use ai_cleaner_core::metrics::SpaceAccounting;
+use ai_cleaner_core::ports::{KillReport, PortsReport};
 use ai_cleaner_core::prune::{PruneRunReport, QuarantineGcReport, WakeReport};
 use ai_cleaner_core::repos::RepoEntry;
 use ai_cleaner_core::scanner::ScanReport;
@@ -325,6 +326,8 @@ pub type WakeReportDto = WakeReport;
 pub type QuarantineGcReportDto = QuarantineGcReport;
 pub type CacheSweepReportDto = CacheSweepReport;
 pub type EnvSetupReportDto = EnvSetupReport;
+pub type PortsReportDto = PortsReport;
+pub type KillReportDto = KillReport;
 
 /// Structured error envelope for `--json` output.
 #[derive(Debug, Clone, Serialize, Deserialize)]

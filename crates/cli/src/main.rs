@@ -34,9 +34,22 @@ use ai_cleaner_core::env_setup::{
 };
 use ai_cleaner_core::error::CleanerError;
 use ai_cleaner_core::fs_identity;
+use ai_cleaner_core::git::auth::{
+    delete_token_from_keychain, load_token_from_keychain, minimum_oauth_scopes, poll_device_flow,
+    start_device_flow, store_token_in_keychain, CurlTransport,
+};
+use ai_cleaner_core::git::identity::{
+    apply_include_if, default_gitconfig_path, inspect_identity, plan_include_if,
+};
+use ai_cleaner_core::git::secrets::{scan_git_history, scan_repo_secrets};
+use ai_cleaner_core::git::track_push::{prepare_track_push_preview, RepoVisibility};
 use ai_cleaner_core::hasher::{scan_and_hash_tree, HashCache, HashOptions};
 use ai_cleaner_core::lock::{unix_now_secs, LockStatus, WriterLock};
 use ai_cleaner_core::metrics::{self, SpaceAccounting, SpaceAccumulator};
+use ai_cleaner_core::ports::{
+    execute_kill_with_toctou, inspect_ports, prepare_kill_target, GRACEFUL_WAIT_SECS,
+    SUPERVISOR_REBIND_WINDOW_SECS,
+};
 use ai_cleaner_core::prune::{gc_quarantine, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS};
 use ai_cleaner_core::repos::{inspect_git_repo, strip_url_credentials};
 use ai_cleaner_core::scanner::{
@@ -221,6 +234,115 @@ enum Commands {
         #[arg(long)]
         agent_config: Option<PathBuf>,
     },
+    /// Read-only Git identity inspection and `includeIf` configuration writer.
+    Git {
+        #[command(subcommand)]
+        action: GitSubcommand,
+    },
+    /// Zero-persistence GitHub authentication (Device Flow + optional OS keychain).
+    Auth {
+        #[command(subcommand)]
+        action: AuthSubcommand,
+    },
+    /// Tiered secret scanner for index, untracked non-ignored files, and opt-in history.
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsSubcommand,
+    },
+    /// Review and opt-in push a local project (default visibility: private, never automatic).
+    TrackPush {
+        /// Local project directory.
+        dir: PathBuf,
+        /// Target GitHub account / owner.
+        #[arg(long)]
+        account: String,
+        /// Target repository name.
+        #[arg(long)]
+        repo: String,
+        /// Repository visibility (`private` by default).
+        #[arg(long, default_value = "private")]
+        visibility: String,
+        /// Branch name (validated against allowlist).
+        #[arg(long, default_value = "main")]
+        branch: String,
+    },
+    /// Inspect real OS listening sockets, classified dev servers, and proxy forwarders.
+    Ports {
+        /// Also list unclassified non-dev listeners (excluding protected agents/LSPs).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop a classified dev-server process listening on `<port>` with two-step confirm + TOCTOU guard.
+    Kill {
+        /// TCP port of the dev-server listener to stop.
+        port: u16,
+        /// Confirm both verification steps non-interactively after preview.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GitSubcommand {
+    /// Inspect effective identity, `git credential fill` username, and public SSH fingerprints.
+    InspectIdentity {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, default_value = "github.com")]
+        host: String,
+    },
+    /// Write an `includeIf "gitdir:..."` block into `~/.gitconfig` (backs up first, previews diff).
+    SetupIdentity {
+        #[arg(long)]
+        gitdir: PathBuf,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthSubcommand {
+    /// Initiate GitHub Device Flow (shows exact scopes before approval).
+    Login {
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        org_scope: bool,
+        #[arg(long)]
+        persist: bool,
+    },
+    /// Check whether a token exists in the OS keychain for `account`.
+    Status {
+        #[arg(long)]
+        account: String,
+    },
+    /// Delete a stored token from the OS keychain for `account`.
+    Logout {
+        #[arg(long)]
+        account: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretsSubcommand {
+    /// Scan Git index (`git ls-files`), untracked unignored files, and `.gitignore` completeness.
+    Scan {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Explicit opt-in full-history scan across all commits.
+    History {
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -382,6 +504,18 @@ fn dispatch(cli: Cli) -> Result<u8> {
             revert,
             agent_config,
         } => cmd_env_setup(&paths, &loaded, apply, yes, revert, agent_config, cli.json),
+        Commands::Git { action } => cmd_git(&loaded, action, cli.json),
+        Commands::Auth { action } => cmd_auth(&loaded, action, cli.json),
+        Commands::Secrets { action } => cmd_secrets(&loaded, action, cli.json),
+        Commands::TrackPush {
+            dir,
+            account,
+            repo,
+            visibility,
+            branch,
+        } => cmd_track_push(&loaded, &dir, &account, &repo, &visibility, &branch, cli.json),
+        Commands::Ports { all } => cmd_ports(&paths, &loaded, all, cli.json),
+        Commands::Kill { port, yes } => cmd_kill(&paths, &loaded, port, yes, cli.json),
     }
 }
 
@@ -2044,6 +2178,426 @@ fn cmd_env_setup(
         if rep.applied {
             println!("Applied environment setup (revert anytime with `ai-cleaner env-setup --revert`).");
         }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_git(
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    action: GitSubcommand,
+    json: bool,
+) -> Result<u8> {
+    let warnings = collect_config_warnings(loaded);
+    match action {
+        GitSubcommand::InspectIdentity { path, host } => {
+            let dir = match path {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let info = inspect_identity(&dir, &host);
+            if json {
+                let env = JsonEnvelope::new("git.inspect_identity", info, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!("user.name          : {}", info.effective_user_name.as_deref().unwrap_or("(unset)"));
+                println!("user.email         : {}", info.effective_user_email.as_deref().unwrap_or("(unset)"));
+                println!("credential user    : {}", info.credential_username.as_deref().unwrap_or("(none)"));
+                println!("global conflict    : {}", info.conflicting_global_user);
+                if info.ssh_public_fingerprints.is_empty() {
+                    println!("ssh pub keys       : (none found)");
+                } else {
+                    for fp in &info.ssh_public_fingerprints {
+                        println!("ssh pub key        : {} ({})", fp.pub_key_path.display(), fp.fingerprint_line);
+                    }
+                }
+            }
+        }
+        GitSubcommand::SetupIdentity {
+            gitdir,
+            name,
+            email,
+            config,
+            apply,
+            yes,
+        } => {
+            let gc_path = config
+                .or_else(default_gitconfig_path)
+                .context("could not resolve ~/.gitconfig path")?;
+            let plan = plan_include_if(&gc_path, &gitdir, &name, &email)?;
+            if apply && !plan.already_configured && !yes {
+                anyhow::bail!("git setup-identity --apply modifies {}; review diff first and pass --yes", gc_path.display());
+            }
+            if apply {
+                let res = apply_include_if(&plan)?;
+                if json {
+                    let env = JsonEnvelope::new("git.setup_identity", res, warnings);
+                    println!("{}", serde_json::to_string_pretty(&env)?);
+                } else {
+                    println!("Updated {} (applied={})", res.gitconfig_path.display(), res.applied);
+                    if let Some(bak) = &res.backup_path {
+                        println!("Backup : {}", bak.display());
+                    }
+                    println!("Profile: {}", res.profile_path.display());
+                }
+            } else if json {
+                let env = JsonEnvelope::new("git.setup_identity.preview", plan, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!("Preview for {}:", plan.gitconfig_path.display());
+                println!("{}", plan.diff_preview);
+                if !plan.conflicting_user_entries.is_empty() {
+                    println!("warning: existing global [user] entries: {}", plan.conflicting_user_entries.join(", "));
+                }
+            }
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_auth(
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    action: AuthSubcommand,
+    json: bool,
+) -> Result<u8> {
+    let warnings = collect_config_warnings(loaded);
+    match action {
+        AuthSubcommand::Login {
+            client_id,
+            org_scope,
+            persist,
+        } => {
+            let scopes = minimum_oauth_scopes(org_scope);
+            eprintln!("Requested GitHub OAuth scopes: {}", scopes.join(", "));
+            let transport = CurlTransport;
+            let device = start_device_flow(&transport, &client_id, &scopes)?;
+            eprintln!(
+                "Open {} and enter code: {}",
+                device.verification_uri, device.user_code
+            );
+            let token = poll_device_flow(
+                &transport,
+                &client_id,
+                &device,
+                &scopes,
+                60,
+                Duration::from_secs(device.interval.max(5)),
+            )?;
+            if persist {
+                store_token_in_keychain(token.account(), &token)?;
+            }
+            if json {
+                let env = JsonEnvelope::new(
+                    "auth.login",
+                    serde_json::json!({
+                        "account": token.account(),
+                        "scopes": token.scopes(),
+                        "persisted_in_keychain": persist,
+                    }),
+                    warnings,
+                );
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!(
+                    "Authenticated as {} (scopes: {}, persisted_in_keychain={persist})",
+                    token.account(),
+                    token.scopes().join(", ")
+                );
+            }
+        }
+        AuthSubcommand::Status { account } => {
+            let present = load_token_from_keychain(&account)?.is_some();
+            if json {
+                let env = JsonEnvelope::new(
+                    "auth.status",
+                    serde_json::json!({ "account": account, "in_keychain": present }),
+                    warnings,
+                );
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!("account={account} in_keychain={present}");
+            }
+        }
+        AuthSubcommand::Logout { account } => {
+            delete_token_from_keychain(&account)?;
+            if json {
+                let env = JsonEnvelope::new(
+                    "auth.logout",
+                    serde_json::json!({ "account": account, "removed": true }),
+                    warnings,
+                );
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!("Removed OS keychain entry for account={account} (if present).");
+            }
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_secrets(
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    action: SecretsSubcommand,
+    json: bool,
+) -> Result<u8> {
+    let warnings = collect_config_warnings(loaded);
+    match action {
+        SecretsSubcommand::Scan { path } => {
+            let dir = match path {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let rep = scan_repo_secrets(&dir, &[])?;
+            let exit = if rep.blocks_push() { EXIT_PRECONDITION } else { EXIT_SUCCESS };
+            if json {
+                let env = JsonEnvelope::new("secrets.scan", rep, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!(
+                    "Secrets scan ({} files): CRITICAL={}, HIGH={}, LOW={}",
+                    rep.scanned_files, rep.critical_count, rep.high_count, rep.low_count
+                );
+                if rep.findings.is_empty() {
+                    println!("(empty state: no secrets detected)");
+                } else {
+                    for f in &rep.findings {
+                        println!(
+                            "  [{:?}] {} {}:{}  fp={}  {}",
+                            f.severity, f.rule_id, f.path, f.line, f.fingerprint, f.remediation
+                        );
+                    }
+                }
+            }
+            Ok(exit)
+        }
+        SecretsSubcommand::History { path } => {
+            let dir = match path {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let cancel = AtomicBool::new(false);
+            let rep = scan_git_history(&dir, &[], &cancel, |n| {
+                if !json {
+                    eprint!("\rScanned {n} commit(s)...   ");
+                    let _ = std::io::stderr().flush();
+                }
+            })?;
+            if !json && rep.scanned_commits > 0 {
+                eprintln!();
+            }
+            let exit = if rep.blocks_push() { EXIT_PRECONDITION } else { EXIT_SUCCESS };
+            if json {
+                let env = JsonEnvelope::new("secrets.history", rep, warnings);
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            } else {
+                println!(
+                    "History scan ({} commits): CRITICAL={}, HIGH={}, LOW={}",
+                    rep.scanned_commits, rep.critical_count, rep.high_count, rep.low_count
+                );
+                if rep.findings.is_empty() {
+                    println!("(empty state: no secrets detected in history)");
+                } else {
+                    for f in &rep.findings {
+                        let sha = f.commit_sha.as_deref().unwrap_or("?");
+                        println!(
+                            "  [{:?}] {} {}:{} (commit {})  fp={}",
+                            f.severity, f.rule_id, f.path, f.line, &sha[..sha.len().min(10)], f.fingerprint
+                        );
+                    }
+                }
+            }
+            Ok(exit)
+        }
+    }
+}
+
+fn cmd_track_push(
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    dir: &Path,
+    account: &str,
+    repo: &str,
+    visibility_str: &str,
+    branch: &str,
+    json: bool,
+) -> Result<u8> {
+    let visibility = if visibility_str.eq_ignore_ascii_case("public") {
+        RepoVisibility::Public
+    } else {
+        RepoVisibility::Private
+    };
+    let preview = prepare_track_push_preview(dir, account, repo, visibility, branch)?;
+    let has_blockers = !preview.blockers.is_empty();
+    if json {
+        let env = JsonEnvelope::new("track_push.preview", preview, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!("Track & Push Preview");
+        println!("  account    : {}", preview.account);
+        println!("  repo       : {}", preview.repo_name);
+        println!("  visibility : {}", preview.visibility);
+        println!("  branch     : {}", preview.branch);
+        if let Some(rem) = &preview.existing_remote {
+            println!("  existing   : {rem}");
+        }
+        println!(
+            "  secrets    : CRITICAL={}, HIGH={}, LOW={}",
+            preview.secret_report.critical_count,
+            preview.secret_report.high_count,
+            preview.secret_report.low_count
+        );
+        if has_blockers {
+            println!("  BLOCKERS:");
+            for b in &preview.blockers {
+                println!("    - {b}");
+            }
+        }
+        println!("  {}", preview.confirmation_prompt);
+    }
+    Ok(if has_blockers {
+        EXIT_PRECONDITION
+    } else {
+        EXIT_SUCCESS
+    })
+}
+
+fn load_known_project_roots(paths: &AppPaths) -> Vec<PathBuf> {
+    if !paths.db_file.exists() {
+        return Vec::new();
+    }
+    IndexDb::open(&paths.db_file)
+        .ok()
+        .and_then(|db| db.load_indexed_projects().ok())
+        .map(|rows| rows.into_iter().map(|r| r.root_path).collect())
+        .unwrap_or_default()
+}
+
+fn format_age_short(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn cmd_ports(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    show_all: bool,
+    json: bool,
+) -> Result<u8> {
+    let known = load_known_project_roots(paths);
+    let report = inspect_ports(&known);
+
+    if json {
+        let env = JsonEnvelope::new("ports", report, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let mut rows: Vec<&ai_cleaner_core::ports::PortListenerEntry> =
+        report.dev_servers.iter().collect();
+    rows.extend(report.proxy_forwarded.iter());
+    if show_all {
+        rows.extend(report.other_listeners.iter());
+    }
+
+    if rows.is_empty() {
+        println!(
+            "(empty state: no dev-server or proxy listeners active; {} other listener(s), {} hard-excluded)",
+            report.other_listeners.len(),
+            report.excluded_count
+        );
+        println!("Note: {}", report.ram_note);
+        return Ok(EXIT_SUCCESS);
+    }
+
+    println!(
+        "{:<7} {:<8} {:<16} {:<24} {:<10} {:<12} {}",
+        "PORT", "PID", "PROCESS", "PROJECT", "AGE", "RAM (~RSS)", "EXPOSURE / NOTES"
+    );
+    for entry in rows {
+        let proj = entry
+            .project_root
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let age = format_age_short(entry.age_secs);
+        let ram = format!("~{}", metrics::format_bytes(entry.approx_ram_bytes));
+        let note = match &entry.disposition {
+            ai_cleaner_core::ports::ListenerDisposition::ProxyForwarded { message } => {
+                format!("{} | {message}", entry.exposure)
+            }
+            ai_cleaner_core::ports::ListenerDisposition::DevServer => {
+                format!("{} | dev-server (score={})", entry.exposure, entry.score)
+            }
+            ai_cleaner_core::ports::ListenerDisposition::NonDevListener { score } => {
+                format!("{} | listener (score={score})", entry.exposure)
+            }
+            ai_cleaner_core::ports::ListenerDisposition::Excluded { reason } => reason.clone(),
+        };
+        println!(
+            "{:<7} {:<8} {:<16} {:<24} {:<10} {:<12} {}",
+            entry.port, entry.pid, entry.process_name, proj, age, ram, note
+        );
+    }
+    println!("\nNote: {}", report.ram_note);
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_kill(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    port: u16,
+    yes: bool,
+    json: bool,
+) -> Result<u8> {
+    let known = load_known_project_roots(paths);
+    let snapshot = prepare_kill_target(port, &known, false)?;
+    let proj_display = snapshot
+        .project_root
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(unknown project)".to_string());
+    let age = format_age_short(snapshot.age_secs);
+
+    if !yes {
+        if json {
+            let env = JsonEnvelope::new("kill.confirm_required", snapshot, collect_config_warnings(loaded));
+            println!("{}", serde_json::to_string_pretty(&env)?);
+            return Ok(EXIT_PRECONDITION);
+        }
+        eprintln!(
+            "Target: port={} | pid={} | process={} | project={} | age={}",
+            snapshot.port, snapshot.pid, snapshot.process_name, proj_display, age
+        );
+        eprint!("Step 1/2 — Type 'yes' to confirm stopping this dev server: ");
+        let _ = std::io::stderr().flush();
+        let mut s1 = String::new();
+        std::io::stdin().read_line(&mut s1)?;
+        if !s1.trim().eq_ignore_ascii_case("yes") {
+            anyhow::bail!("aborted by user at confirmation step 1");
+        }
+        eprint!("Step 2/2 — Type PID {} to confirm: ", snapshot.pid);
+        let _ = std::io::stderr().flush();
+        let mut s2 = String::new();
+        std::io::stdin().read_line(&mut s2)?;
+        if s2.trim() != snapshot.pid.to_string() {
+            anyhow::bail!("aborted by user at confirmation step 2 (PID mismatch)");
+        }
+    }
+
+    let rep = execute_kill_with_toctou(
+        &snapshot,
+        Duration::from_secs(GRACEFUL_WAIT_SECS),
+        Duration::from_secs(SUPERVISOR_REBIND_WINDOW_SECS),
+    )?;
+    if json {
+        let env = JsonEnvelope::new("kill", rep, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!("{}", rep.message);
     }
     Ok(EXIT_SUCCESS)
 }

@@ -64,4 +64,25 @@ R9  RUN IT. Before declaring a prompt complete, the code must compile with
 R10 REPORT HONESTLY. At the end of every prompt, output a "REALITY REPORT":
     what is fully implemented and verified, what is implemented but unverified,
     and what is not implemented. Never claim more than you did.
+    ## §B. ANTI-FAKE CHECKLIST — run before accepting any prompt's output
+
+```
+[ ] grep -rn "TODO\|FIXME\|unimplemented\|todo!()" crates/ gui/   -> must be empty
+[ ] grep -rn "seed\|mock\|fake\|dummy\|sample_\|placeholder" crates/ gui/ src/ -> every hit justified
+[ ] grep -rnE '"/(home|Users|mnt|media)/' crates/                 -> no literal user paths
+[ ] grep -rn "C:\\\\\|D:\\\\" crates/ gui/                          -> no literal drive letters
+[ ] every number on screen traceable to a runtime measurement
+[ ] `cargo build --locked` passes
+[ ] `cargo test` passes
+[ ] the app still works with networking disabled
+[ ] no analytics, telemetry, crash-reporting or phone-home dependency in Cargo.toml
+[ ] every command has --json and documented exit codes
+[ ] no blob carries a read-only bit (Prompt 3 section 2)
+[ ] no symlink is followed, hashed or replaced (Prompt 4 section 4)
+[ ] a hostile renderer cannot pass an arbitrary path into a mutating IPC command
+[ ] no secret text appears in SQLite, logs, or a crash dump
+[ ] `duplicates` excludes same-inode pairs
+[ ] the CLI respects the single-writer lock instead of becoming a second writer
+[ ] a real deduped project still passes `npm ci`
+```
 ```
