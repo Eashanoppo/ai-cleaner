@@ -1,0 +1,173 @@
+name: CI & Quality Gates
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  RUSTDOCFLAGS: "-D warnings"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  matrix-checks:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - label: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+          - label: ubuntu-22.04-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - label: ubuntu-24.04-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - label: macos-14-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - label: macos-13-x64
+            os: macos-13
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Rust target installed
+        run: rustup target add ${{ matrix.target }}
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (--all-targets -D warnings)
+        run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+      - name: Build (--locked)
+        run: cargo build --locked --target ${{ matrix.target }}
+      - name: Test (--locked)
+        if: matrix.label != 'windows-arm64'
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Explicit skip notice (windows-arm64 cross-compile on x64 runner)
+        if: matrix.label == 'windows-arm64'
+        run: echo "EXPLICIT SKIP: runtime tests on aarch64-pc-windows-msvc skipped on x64 hosted runner (cross-compiled only)"
+      - name: Doc check (no warnings)
+        run: cargo doc --no-deps --locked --target ${{ matrix.target }}
+      - name: Check Tauri security config (no eval, no shell, strict CSP)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          conf = json.loads(pathlib.Path("gui/src-tauri/tauri.conf.json").read_text())
+          app = conf.get("app", {})
+          assert app.get("withGlobalTauri") is False, "withGlobalTauri must be false"
+          sec = app.get("security", {})
+          assert sec.get("freezePrototype") is True, "freezePrototype must be true"
+          csp = sec.get("csp", "")
+          assert "default-src 'self'" in csp, f"CSP missing default-src 'self': {csp}"
+          assert "unsafe-eval" not in csp and "eval" not in csp, f"CSP allows eval: {csp}"
+          cap = json.loads(pathlib.Path("gui/src-tauri/capabilities/default.json").read_text())
+          for perm in cap.get("permissions", []):
+              assert "shell" not in perm.lower(), f"shell capability forbidden: {perm}"
+              assert "fs:" not in perm.lower(), f"arbitrary fs capability forbidden: {perm}"
+          print("Tauri security posture assertions PASSED")
+          PY
+
+  filesystem-matrix-linux:
+    name: Linux FS Matrix (ext4 / btrfs / xfs)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, btrfs, xfs]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install filesystem tools
+        run: sudo apt-get update && sudo apt-get install -y e2fsprogs btrfs-progs xfsprogs
+      - name: Create loop-mounted ${{ matrix.fs }} image and run filesystem tests
+        run: |
+          set -euo pipefail
+          IMG="$(mktemp -u /tmp/aicleaner-${{ matrix.fs }}-XXXX.img)"
+          MNT="/mnt/aicleaner-${{ matrix.fs }}"
+          truncate -s 512M "$IMG"
+          case "${{ matrix.fs }}" in
+            ext4) sudo mkfs.ext4 -F "$IMG" ;;
+            btrfs) sudo mkfs.btrfs -f "$IMG" ;;
+            xfs) sudo mkfs.xfs -f "$IMG" ;;
+          esac
+          sudo mkdir -p "$MNT"
+          sudo mount -o loop "$IMG" "$MNT"
+          sudo chown "$USER":"$USER" "$MNT"
+          TMPDIR="$MNT" cargo test --locked -p ai-cleaner-core --test store_tests --test dedupe_tests --test phase2_tests
+          sudo umount "$MNT"
+          rm -f "$IMG"
+
+  filesystem-matrix-windows:
+    name: Windows FS Matrix (VHDX NTFS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create and mount disposable NTFS VHDX and run filesystem tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vhdx = Join-Path $env:TEMP "aicleaner-test.vhdx"
+          $script = @"
+          create vdisk file="$vhdx" maximum=512 type=expandable
+          select vdisk file="$vhdx"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label="AICLEANER_TEST"
+          assign letter=V
+          exit
+          "@
+          $scriptPath = Join-Path $env:TEMP "diskpart.txt"
+          Set-Content -Path $scriptPath -Value $script
+          diskpart /s $scriptPath
+          $env:TMP = "V:\"
+          $env:TEMP = "V:\"
+          try {
+            cargo test --locked -p ai-cleaner-core --test store_tests --test dedupe_tests --test phase2_tests
+          } finally {
+            $detach = "select vdisk file=`"$vhdx`"`ndetach vdisk`nexit"
+            Set-Content -Path $scriptPath -Value $detach
+            diskpart /s $scriptPath | Out-Null
+            Remove-Item -Force -ErrorAction SilentlyContinue $vhdx, $scriptPath
+          }
+
+  supply-chain:
+    name: Supply Chain (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+          arguments: --locked
+
+  verify-release-signatures:
+    name: Verify Release Signatures
+    if: github.event_name == 'release'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if any Windows release artifact is unsigned
+        shell: pwsh
+        run: |
+          $artifacts = Get-ChildItem -Path "dist-release" -Include "*.exe","*.msi" -Recurse -ErrorAction Stop
+          if ($artifacts.Count -eq 0) {
+            throw "No release artifacts found to verify"
+          }
+          foreach ($art in $artifacts) {
+            $sig = Get-AuthenticodeSignature -FilePath $art.FullName
+            if ($sig.Status -ne "Valid") {
+              throw "UNSIGNED OR INVALID SIGNATURE: $($art.FullName) (status=$($sig.Status))"
+            }
+            Write-Host "Verified valid signature: $($art.FullName)"
+          }

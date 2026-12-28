@@ -1,4 +1,9 @@
 /target/
+**/target/
+**/node_modules/
+gui/dist/
+gui/src-tauri/gen/
+mutants.out/
 *.db
 *.db-wal
 *.db-shm

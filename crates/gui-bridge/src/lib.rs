@@ -82,6 +82,25 @@ pub struct DaemonEventDto {
     pub kind: String,
     pub message: String,
     pub ts: u64,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub current: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub eta_secs: Option<u64>,
+}
+
+/// Typed mutation payload validated by both Tauri IPC and the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigUpdateDto {
+    pub store_size_cap_gb: u64,
+    pub quiet_start: String,
+    pub quiet_end: String,
+    pub auto_prune_enabled: bool,
 }
 
 /// IPC request frame (newline-delimited JSON).
@@ -92,6 +111,16 @@ pub enum IpcRequest {
     Status,
     Subscribe,
     StartJob { kind: String, path: Option<String> },
+    ApplyDedupe { project_root: String, confirmed_yes: bool },
+    ApplyPrune { project_root: String, confirmed_yes: bool },
+    WakeProject { project_root: String },
+    UndoBatch { batch_id: Option<String> },
+    SweepCaches { categories: Vec<String>, confirmed_yes: bool },
+    ApplyEnvSetup { include_agents: bool, confirmed_yes: bool },
+    RevertEnvSetup { confirmed_yes: bool },
+    UpdateConfig { update: ConfigUpdateDto },
+    KillPort { port: u16, expected_pid: u32, expected_start_time: Option<u64>, expected_cmdline: String },
+    UninstallPurge { purge_store: bool, confirmed_yes: bool },
     Shutdown,
 }
 
@@ -102,6 +131,7 @@ pub enum IpcResponse {
     Pong { pid: u32, protocol_version: u32 },
     Ok { daemon: DaemonStatusDto, protocol_version: u32 },
     JobAccepted { kind: String, protocol_version: u32 },
+    ActionOk { kind: String, summary: String, undo_token: Option<String>, payload_json: Option<String>, protocol_version: u32 },
     Event { event: DaemonEventDto },
     ShuttingDown { protocol_version: u32 },
     Error { message: String, protocol_version: u32 },
@@ -181,6 +211,20 @@ pub struct DoctorReportDto {
     pub data_dir_fs: Option<FilesystemDto>,
     pub lock: LockStatusDto,
     pub filesystems: Vec<FilesystemDto>,
+    #[serde(default)]
+    pub av_throttling_suspected: bool,
+    #[serde(default)]
+    pub av_exclusion_doc: String,
+}
+
+/// Summary DTO emitted by `ai-cleaner purge --all`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurgeReportDto {
+    pub dry_run: bool,
+    pub purged: bool,
+    pub env_files_reverted: usize,
+    pub removed_paths: Vec<String>,
+    pub target_paths: Vec<String>,
 }
 
 /// Summary DTO for a real streaming BLAKE3 hashing pass.
@@ -334,4 +378,215 @@ pub type KillReportDto = KillReport;
 pub struct ErrorDto {
     pub error: String,
     pub exit_code: i32,
+}
+
+// ============================================================================
+// GUI-Specific Read DTOs (all values measured at runtime, paginated in core)
+// ============================================================================
+
+/// Single health check row displayed in Overview -> System Health.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiHealthCheckDto {
+    pub id: String,
+    pub label: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Single project space bar entry for Overview -> Space by Project.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiProjectBarDto {
+    pub name: String,
+    pub root_path: String,
+    pub ecosystem: String,
+    pub allocated_bytes: u64,
+    pub apparent_bytes: u64,
+    pub unique_inode_bytes: u64,
+}
+
+/// Real prune outcome counts for Overview -> Prune Outcomes donut.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiPruneOutcomesDto {
+    pub active: usize,
+    pub idle_14d: usize,
+    pub hibernated: usize,
+    pub cloud_synced: usize,
+    pub no_lockfile: usize,
+    pub excluded: usize,
+}
+
+/// Complete Overview snapshot computed from real disk/DB/OS state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiOverviewDto {
+    pub index_initialized: bool,
+    pub scan_count: u64,
+    pub project_count: usize,
+    pub ecosystems: BTreeMap<String, usize>,
+    pub node_modules_space: SpaceAccounting,
+    pub venv_space: SpaceAccounting,
+    pub reclaimable_allocated_bytes: u64,
+    pub already_shared_paths: u64,
+    pub store_backed_projects: usize,
+    pub store_allocated_bytes: u64,
+    pub store_exists: bool,
+    pub untracked_count: usize,
+    pub duplicate_count: usize,
+    pub unresolved_preconditions: usize,
+    pub health_checks_passed: usize,
+    pub health_checks_total: usize,
+    pub health_checks: Vec<GuiHealthCheckDto>,
+    pub space_by_project: Vec<GuiProjectBarDto>,
+    pub prune_outcomes: GuiPruneOutcomesDto,
+    pub daemon_running: bool,
+    pub daemon_pid: Option<u32>,
+    pub daemon_active_job: Option<String>,
+    pub store_root: String,
+    pub last_scan_ts: Option<u64>,
+    pub warnings: Vec<String>,
+}
+
+/// Row in the Dedupe preview table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiDedupeRowDto {
+    pub project_root: String,
+    pub project_name: String,
+    pub package_manager: Option<String>,
+    pub files_candidate: u64,
+    pub reclaimable_allocated_bytes: u64,
+    pub status: String,
+    pub skip_reason: Option<String>,
+    pub requires_yes_confirmation: bool,
+    pub apply_run_number: u64,
+    pub strategy: String,
+}
+
+/// Grouped skip reason summary for Dedupe view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiSkipGroupDto {
+    pub reason: String,
+    pub count: usize,
+}
+
+/// Paginated Dedupe plan preview response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiDedupePreviewDto {
+    pub total_rows: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub rows: Vec<GuiDedupeRowDto>,
+    pub skip_groups: Vec<GuiSkipGroupDto>,
+    pub total_reclaimable_allocated_bytes: u64,
+    pub total_candidate_files: u64,
+    pub last_undo_token: Option<String>,
+}
+
+/// Row in the Prune/Wake table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiPruneRowDto {
+    pub project_root: String,
+    pub project_name: String,
+    pub ecosystem: String,
+    pub status_badge: String,
+    pub idle_days: u64,
+    pub allocated_bytes: u64,
+    pub eligible_dirs: Vec<String>,
+    pub eligible_allocated_bytes: u64,
+    pub skip_reason: Option<String>,
+    pub has_manifest: bool,
+    pub hibernated: bool,
+    pub can_wake: bool,
+    pub can_prune: bool,
+}
+
+/// Paginated Prune/Wake response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiPrunePageDto {
+    pub total_rows: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub rows: Vec<GuiPruneRowDto>,
+    pub outcomes: GuiPruneOutcomesDto,
+    pub auto_prune_enabled: bool,
+    pub last_undo_token: Option<String>,
+}
+
+/// Single GitHub account grouping with sanitized repositories.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiGithubAccountGroupDto {
+    pub account_label: String,
+    pub host: String,
+    pub repos: Vec<RepoEntry>,
+}
+
+/// Complete GitHub view snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiGitHubReportDto {
+    pub accounts: Vec<GuiGithubAccountGroupDto>,
+    pub untracked: Vec<UntrackedProjectEntry>,
+    pub total_repos: usize,
+    pub total_untracked: usize,
+}
+
+/// Safe Track & Push preflight preview returned to the GUI wizard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiTrackPushPreviewDto {
+    pub dir: String,
+    pub account: String,
+    pub repo_name: String,
+    pub visibility: String,
+    pub branch: String,
+    pub is_existing_git: bool,
+    pub existing_remote: Option<String>,
+    pub nested_inside_repo: Option<String>,
+    pub tracked_by_different_account: bool,
+    pub files_preview: Vec<String>,
+    pub diffstat: String,
+    pub secret_findings_count: usize,
+    pub critical_count: usize,
+    pub high_count: usize,
+    pub low_count: usize,
+    pub finding_summaries: Vec<String>,
+    pub confirmation_prompt: String,
+    pub blockers: Vec<String>,
+}
+
+/// Complete Settings view DTO backed by real OS paths and config.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiSettingsDto {
+    pub config_path: String,
+    pub data_dir: String,
+    pub store_root: String,
+    pub store_size_cap_gb: u64,
+    pub store_allocated_bytes: u64,
+    pub gc_after_days: u32,
+    pub quiet_start: String,
+    pub quiet_end: String,
+    pub auto_prune_enabled: bool,
+    pub notify_after_days: u32,
+    pub prune_after_days: u32,
+    pub env_setup_applied: bool,
+    pub env_diff_preview: String,
+    pub env_target_path: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Real progress event emitted over IPC / Tauri events during long operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiProgressEventDto {
+    pub phase: String,
+    pub current: u64,
+    pub total: u64,
+    pub bytes: u64,
+    pub eta_secs: Option<u64>,
+    pub message: String,
+}
+
+/// Action completion result surfaced in the GUI summary banner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiActionResultDto {
+    pub ok: bool,
+    pub kind: String,
+    pub summary: String,
+    pub undo_token: Option<String>,
+    pub warnings: Vec<String>,
 }

@@ -17,14 +17,27 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ai_cleaner_core::cache::sweep_caches;
 use ai_cleaner_core::config::{AppPaths, Config};
 use ai_cleaner_core::db::IndexDb;
+use ai_cleaner_core::dedupe::{run_dedupe_project, undo_batch};
+use ai_cleaner_core::env_setup::{
+    apply_env_plans, managed_cache_env_vars, plan_shell_profile_edit, resolve_user_shell_profile,
+    revert_env_changes,
+};
 use ai_cleaner_core::lock::{unix_now_secs, WriterLock};
-use ai_cleaner_core::prune::{evaluate_prune_candidates, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS};
+use ai_cleaner_core::ports::{
+    execute_kill_with_toctou, KillTargetSnapshot, GRACEFUL_WAIT_SECS,
+    SUPERVISOR_REBIND_WINDOW_SECS,
+};
+use ai_cleaner_core::sys::SocketProtocol;
+use ai_cleaner_core::prune::{
+    evaluate_prune_candidates, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS,
+};
 use ai_cleaner_core::scanner::{run_scan, ScanMode, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH};
 use ai_cleaner_core::store::discover_stores;
 use ai_cleaner_gui_bridge::{
-    DaemonEventDto, DaemonStatusDto, IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION,
+    ConfigUpdateDto, DaemonEventDto, DaemonStatusDto, IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -96,8 +109,22 @@ impl DaemonState {
     }
 
     fn push_event(&self, kind: &str, message: impl Into<String>) {
+        self.push_progress(kind, message, None, None, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_progress(
+        &self,
+        kind: &str,
+        message: impl Into<String>,
+        phase: Option<String>,
+        current: Option<u64>,
+        total: Option<u64>,
+        bytes: Option<u64>,
+        eta_secs: Option<u64>,
+    ) {
         if let Ok(mut guard) = self.events.lock() {
-            if guard.len() >= 100 {
+            if guard.len() >= 200 {
                 guard.remove(0);
             }
             guard.push(DaemonEventDto {
@@ -105,6 +132,11 @@ impl DaemonState {
                 kind: kind.to_string(),
                 message: message.into(),
                 ts: unix_now_secs(),
+                phase,
+                current,
+                total,
+                bytes,
+                eta_secs,
             });
         }
     }
@@ -497,6 +529,11 @@ fn handle_client(
                     kind: "heartbeat".to_string(),
                     message: "subscribed".to_string(),
                     ts: unix_now_secs(),
+                    phase: None,
+                    current: None,
+                    total: None,
+                    bytes: None,
+                    eta_secs: None,
                 });
             IpcResponse::Event { event: latest }
         }
@@ -515,7 +552,15 @@ fn handle_client(
                 let j_data = paths.data_dir.clone();
                 let j_cfg_dir = paths.config_dir.clone();
                 thread::spawn(move || {
-                    j_state.push_event("job_started", &job_kind);
+                    j_state.push_progress(
+                        "job_started",
+                        &job_kind,
+                        Some(job_kind.clone()),
+                        Some(0),
+                        Some(0),
+                        Some(0),
+                        None,
+                    );
                     let target = path.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
                     match job_kind.as_str() {
                         "scan" => {
@@ -529,33 +574,62 @@ fn handle_client(
                                 known_project_roots: Vec::new(),
                             };
                             let cancel = AtomicBool::new(false);
-                            if let Ok(rep) = run_scan(&req, &cancel, |_| {}) {
+                            if let Ok(rep) = run_scan(&req, &cancel, |ev| {
+                                j_state.push_progress(
+                                    "progress",
+                                    format!("scanning {}", ev.phase),
+                                    Some(ev.phase.clone()),
+                                    Some(ev.projects_done as u64),
+                                    Some(ev.projects_total as u64),
+                                    Some(ev.apparent_bytes),
+                                    ev.eta_seconds.map(|s| s.max(0.0) as u64),
+                                );
+                            }) {
                                 if let Ok(mut g) = j_db.lock() {
                                     let _ = g.record_scan_report(&rep);
+                                }
+                                if let Ok(mut roots) = j_state.watched_roots.lock() {
+                                    *roots = rep.projects.iter().map(|p| p.root_path.clone()).collect();
                                 }
                             }
                         }
                         "prune" => {
                             if let Ok(mut g) = j_db.lock() {
-                                let _ = prune_project(
-                                    &target,
-                                    &j_store,
-                                    &mut g,
-                                    DEFAULT_QUARANTINE_DAYS,
-                                    true,
-                                );
+                                if is_indexed_project(&g, &target) {
+                                    let _ = prune_project(
+                                        &target,
+                                        &j_store,
+                                        &mut g,
+                                        DEFAULT_QUARANTINE_DAYS,
+                                        true,
+                                    );
+                                } else {
+                                    warn!("refusing prune for unindexed path: {}", target.display());
+                                }
                             }
                         }
                         "wake" => {
                             if let Ok(g) = j_db.lock() {
-                                let _ = wake_project(&target, &j_store, &g);
+                                if is_indexed_project(&g, &target) {
+                                    let _ = wake_project(&target, &j_store, &g);
+                                } else {
+                                    warn!("refusing wake for unindexed path: {}", target.display());
+                                }
                             }
                         }
                         other => {
                             warn!("unsupported daemon job kind: {other}");
                         }
                     }
-                    j_state.push_event("job_finished", &job_kind);
+                    j_state.push_progress(
+                        "job_finished",
+                        &job_kind,
+                        Some("done".to_string()),
+                        Some(1),
+                        Some(1),
+                        None,
+                        Some(0),
+                    );
                     j_state.release_job();
                 });
                 IpcResponse::JobAccepted {
@@ -564,6 +638,42 @@ fn handle_client(
                 }
             }
         }
+        Ok(IpcRequest::ApplyDedupe {
+            project_root,
+            confirmed_yes,
+        }) => handle_apply_dedupe(db, config, state, paths, store_base, &project_root, confirmed_yes),
+        Ok(IpcRequest::ApplyPrune {
+            project_root,
+            confirmed_yes,
+        }) => handle_apply_prune(db, state, store_base, &project_root, confirmed_yes),
+        Ok(IpcRequest::WakeProject { project_root }) => {
+            handle_wake_project(db, state, store_base, &project_root)
+        }
+        Ok(IpcRequest::UndoBatch { batch_id }) => {
+            handle_undo_batch(db, state, store_base, batch_id.as_deref())
+        }
+        Ok(IpcRequest::SweepCaches {
+            categories,
+            confirmed_yes,
+        }) => handle_sweep_caches(state, &categories, confirmed_yes),
+        Ok(IpcRequest::ApplyEnvSetup {
+            include_agents: _,
+            confirmed_yes,
+        }) => handle_apply_env_setup(db, state, store_base, confirmed_yes),
+        Ok(IpcRequest::RevertEnvSetup { confirmed_yes }) => {
+            handle_revert_env_setup(db, state, confirmed_yes)
+        }
+        Ok(IpcRequest::UpdateConfig { update }) => handle_update_config(paths, &update),
+        Ok(IpcRequest::KillPort {
+            port,
+            expected_pid,
+            expected_start_time,
+            expected_cmdline,
+        }) => handle_kill_port(db, state, port, expected_pid, expected_start_time, &expected_cmdline),
+        Ok(IpcRequest::UninstallPurge {
+            purge_store,
+            confirmed_yes,
+        }) => handle_uninstall_purge(db, state, paths, store_base, purge_store, confirmed_yes, shutdown),
         Ok(IpcRequest::Shutdown) => {
             shutdown.store(true, Ordering::Relaxed);
             IpcResponse::ShuttingDown {
@@ -583,6 +693,475 @@ fn handle_client(
     writer.flush()?;
     let _ = writer.shutdown(Shutdown::Both);
     Ok(())
+}
+
+fn ipc_err(msg: impl Into<String>) -> IpcResponse {
+    IpcResponse::Error {
+        message: msg.into(),
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
+}
+
+fn is_indexed_project(db: &IndexDb, candidate: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let target = norm(candidate);
+    db.load_indexed_projects()
+        .unwrap_or_default()
+        .into_iter()
+        .any(|p| norm(&p.root_path) == target)
+}
+
+fn validate_hhmm(s: &str) -> bool {
+    let Some((h, m)) = s.trim().split_once(':') else {
+        return false;
+    };
+    let Ok(hh) = h.parse::<u32>() else {
+        return false;
+    };
+    let Ok(mm) = m.parse::<u32>() else {
+        return false;
+    };
+    hh < 24 && mm < 60
+}
+
+fn handle_apply_dedupe(
+    db: &Arc<Mutex<IndexDb>>,
+    config: &Arc<Config>,
+    state: &Arc<DaemonState>,
+    paths: &AppPaths,
+    store_base: &PathBuf,
+    project_root: &str,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("dedupe apply requires explicit confirmation");
+    }
+    if project_root.is_empty() || project_root.contains('\0') {
+        return ipc_err("invalid project_root");
+    }
+    if let Err(e) = state.try_claim_job("dedupe") {
+        return ipc_err(e);
+    }
+    let proj_path = PathBuf::from(project_root);
+    let excluded = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_base.clone()];
+    let cancel = AtomicBool::new(false);
+    let result = {
+        let Ok(mut db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        if !is_indexed_project(&db_guard, &proj_path) {
+            state.release_job();
+            return ipc_err("refusing dedupe: path is not an indexed project");
+        }
+        run_dedupe_project(
+            &proj_path,
+            store_base,
+            &excluded,
+            config,
+            &mut db_guard,
+            true,
+            true,
+            &cancel,
+            |p| {
+                state.push_progress(
+                    "progress",
+                    format!("dedupe {}: {}/{}", p.phase, p.files_done, p.files_total),
+                    Some(p.phase.clone()),
+                    Some(p.files_done as u64),
+                    Some(p.files_total as u64),
+                    Some(p.bytes_processed),
+                    None,
+                );
+            },
+        )
+    };
+    state.release_job();
+    match result {
+        Ok(rep) => IpcResponse::ActionOk {
+            kind: "dedupe".to_string(),
+            summary: format!(
+                "Linked {} file(s), stored {} new blob(s), reclaimed {} allocated bytes",
+                rep.files_linked, rep.blobs_stored, rep.reclaimed_allocated_bytes
+            ),
+            undo_token: rep.undo_token.clone(),
+            payload_json: serde_json::to_string(&rep).ok(),
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("dedupe failed: {err}")),
+    }
+}
+
+fn handle_apply_prune(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &PathBuf,
+    project_root: &str,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("prune apply requires explicit confirmation");
+    }
+    if project_root.is_empty() || project_root.contains('\0') {
+        return ipc_err("invalid project_root");
+    }
+    if let Err(e) = state.try_claim_job("prune") {
+        return ipc_err(e);
+    }
+    let proj_path = PathBuf::from(project_root);
+    let result = {
+        let Ok(mut db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        if !is_indexed_project(&db_guard, &proj_path) {
+            state.release_job();
+            return ipc_err("refusing prune: path is not an indexed project");
+        }
+        prune_project(
+            &proj_path,
+            store_base,
+            &mut db_guard,
+            DEFAULT_QUARANTINE_DAYS,
+            true,
+        )
+    };
+    state.release_job();
+    match result {
+        Ok(rep) => IpcResponse::ActionOk {
+            kind: "prune".to_string(),
+            summary: format!(
+                "Quarantined {} directory(ies), {} allocated bytes moved to quarantine",
+                rep.quarantined_dirs.len(),
+                rep.total_quarantined_allocated_bytes
+            ),
+            undo_token: rep.manifest_path.as_ref().map(|p| p.display().to_string()),
+            payload_json: serde_json::to_string(&rep).ok(),
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("prune failed: {err}")),
+    }
+}
+
+fn handle_wake_project(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &PathBuf,
+    project_root: &str,
+) -> IpcResponse {
+    if project_root.is_empty() || project_root.contains('\0') {
+        return ipc_err("invalid project_root");
+    }
+    if let Err(e) = state.try_claim_job("wake") {
+        return ipc_err(e);
+    }
+    let proj_path = PathBuf::from(project_root);
+    let result = {
+        let Ok(db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        if !is_indexed_project(&db_guard, &proj_path) {
+            state.release_job();
+            return ipc_err("refusing wake: path is not an indexed project");
+        }
+        wake_project(&proj_path, store_base, &db_guard)
+    };
+    state.release_job();
+    match result {
+        Ok(rep) => IpcResponse::ActionOk {
+            kind: "wake".to_string(),
+            summary: format!(
+                "Restored {} directory(ies) from quarantine, {} file(s) from store ({} missing)",
+                rep.dirs_restored_by_rename,
+                rep.files_relinked_from_store,
+                rep.files_missing_from_store
+            ),
+            undo_token: None,
+            payload_json: serde_json::to_string(&rep).ok(),
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("wake failed: {err}")),
+    }
+}
+
+fn handle_undo_batch(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &PathBuf,
+    batch_id: Option<&str>,
+) -> IpcResponse {
+    if let Some(b) = batch_id {
+        if b.contains('\0') || b.len() > 128 {
+            return ipc_err("invalid batch_id");
+        }
+    }
+    if let Err(e) = state.try_claim_job("undo") {
+        return ipc_err(e);
+    }
+    let result = {
+        let Ok(db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        undo_batch(&db_guard, store_base, batch_id)
+    };
+    state.release_job();
+    match result {
+        Ok(rep) => IpcResponse::ActionOk {
+            kind: "undo".to_string(),
+            summary: format!(
+                "Restored {} file(s) to private writable copies ({} skipped already private)",
+                rep.files_restored, rep.skipped_already_private
+            ),
+            undo_token: Some(rep.batch_id.clone()),
+            payload_json: serde_json::to_string(&rep).ok(),
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("undo failed: {err}")),
+    }
+}
+
+fn handle_sweep_caches(
+    state: &Arc<DaemonState>,
+    categories: &[String],
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("cache sweep requires explicit confirmation");
+    }
+    const ALLOWED: &[&str] = &[
+        "playwright",
+        "huggingface",
+        "npm",
+        "pip",
+        "uv",
+        "yarn",
+        "cargo",
+        "gradle",
+    ];
+    if categories.is_empty() {
+        return ipc_err("no cache category selected");
+    }
+    for c in categories {
+        if !ALLOWED.contains(&c.as_str()) {
+            return ipc_err(format!("unknown cache category: {c}"));
+        }
+    }
+    if let Err(e) = state.try_claim_job("cache_sweep") {
+        return ipc_err(e);
+    }
+    let mut total_reclaimed = 0u64;
+    let mut swept_names = Vec::new();
+    for cat in categories {
+        match sweep_caches(Some(cat.as_str()), true, &|entry| entry.open_handle_pids.is_empty()) {
+            Ok(rep) => {
+                total_reclaimed = total_reclaimed.saturating_add(rep.total_reclaimed_allocated_bytes);
+                for c in rep.categories {
+                    if c.swept {
+                        swept_names.push(c.category);
+                    }
+                }
+            }
+            Err(err) => {
+                state.release_job();
+                return ipc_err(format!("cache sweep failed for {cat}: {err}"));
+            }
+        }
+    }
+    state.release_job();
+    IpcResponse::ActionOk {
+        kind: "cache_sweep".to_string(),
+        summary: format!(
+            "Swept {} cache category(ies) ({}), reclaimed {} allocated bytes",
+            swept_names.len(),
+            swept_names.join(", "),
+            total_reclaimed
+        ),
+        undo_token: None,
+        payload_json: None,
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
+}
+
+fn handle_apply_env_setup(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &PathBuf,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("env-setup apply requires explicit confirmation");
+    }
+    let Some(profile) = resolve_user_shell_profile() else {
+        return ipc_err("unable to resolve user shell profile path");
+    };
+    let kvs = managed_cache_env_vars(store_base);
+    let plan = match plan_shell_profile_edit(&profile, &kvs, cfg!(target_os = "windows")) {
+        Ok(p) => p,
+        Err(err) => return ipc_err(format!("failed to plan env setup: {err}")),
+    };
+    let Ok(db_guard) = db.lock() else {
+        return ipc_err("database mutex poisoned");
+    };
+    match apply_env_plans(&db_guard, &[plan]) {
+        Ok(count) => {
+            state.push_event("env_setup", format!("updated {count} file(s)"));
+            IpcResponse::ActionOk {
+                kind: "env_setup_apply".to_string(),
+                summary: format!("Updated {count} shell profile file(s) without PATH shims"),
+                undo_token: None,
+                payload_json: None,
+                protocol_version: IPC_PROTOCOL_VERSION,
+            }
+        }
+        Err(err) => ipc_err(format!("env-setup failed: {err}")),
+    }
+}
+
+fn handle_revert_env_setup(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("env-setup revert requires explicit confirmation");
+    }
+    let Ok(db_guard) = db.lock() else {
+        return ipc_err("database mutex poisoned");
+    };
+    match revert_env_changes(&db_guard) {
+        Ok(count) => {
+            state.push_event("env_revert", format!("reverted {count} file(s)"));
+            IpcResponse::ActionOk {
+                kind: "env_setup_revert".to_string(),
+                summary: format!("Reverted {count} file(s) to exact prior bytes"),
+                undo_token: None,
+                payload_json: None,
+                protocol_version: IPC_PROTOCOL_VERSION,
+            }
+        }
+        Err(err) => ipc_err(format!("env-setup revert failed: {err}")),
+    }
+}
+
+fn handle_update_config(paths: &AppPaths, update: &ConfigUpdateDto) -> IpcResponse {
+    if update.store_size_cap_gb == 0 || update.store_size_cap_gb > 100_000 {
+        return ipc_err("store_size_cap_gb must be between 1 and 100000");
+    }
+    if !validate_hhmm(&update.quiet_start) || !validate_hhmm(&update.quiet_end) {
+        return ipc_err("quiet hours must use valid 24-hour HH:MM format");
+    }
+    let mut cfg = Config::load_from_path(&paths.config_file).config;
+    cfg.store.size_cap_gb = update.store_size_cap_gb;
+    cfg.prune.quiet_hours.start = update.quiet_start.trim().to_string();
+    cfg.prune.quiet_hours.end = update.quiet_end.trim().to_string();
+    cfg.prune.enable_auto = update.auto_prune_enabled;
+    let toml_text = match cfg.to_toml_string() {
+        Ok(t) => t,
+        Err(err) => return ipc_err(format!("failed to serialize config: {err}")),
+    };
+    if let Some(parent) = paths.config_file.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            return ipc_err(format!("failed to create config dir: {err}"));
+        }
+    }
+    if let Err(err) = fs::write(&paths.config_file, toml_text) {
+        return ipc_err(format!("failed to write config: {err}"));
+    }
+    IpcResponse::ActionOk {
+        kind: "config_update".to_string(),
+        summary: "Saved configuration (restart daemon for scheduled jobs to reload)".to_string(),
+        undo_token: None,
+        payload_json: None,
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
+}
+
+fn handle_kill_port(
+    _db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    port: u16,
+    expected_pid: u32,
+    expected_start_time: Option<u64>,
+    expected_cmdline: &str,
+) -> IpcResponse {
+    if port == 0 || expected_pid <= 4 {
+        return ipc_err("invalid port or protected system PID");
+    }
+    let Some(start_time) = expected_start_time else {
+        return ipc_err("missing expected_start_time snapshot for TOCTOU guard");
+    };
+    let target = KillTargetSnapshot {
+        port,
+        protocol: SocketProtocol::Tcp,
+        pid: expected_pid,
+        process_name: String::new(),
+        project_root: None,
+        start_time,
+        age_secs: 0,
+        cmdline: expected_cmdline.to_string(),
+    };
+    match execute_kill_with_toctou(
+        &target,
+        Duration::from_secs(GRACEFUL_WAIT_SECS),
+        Duration::from_secs(SUPERVISOR_REBIND_WINDOW_SECS),
+    ) {
+        Ok(rep) => {
+            state.push_event("kill_port", format!("port={port} pid={expected_pid}"));
+            IpcResponse::ActionOk {
+                kind: "kill_port".to_string(),
+                summary: rep.message.clone(),
+                undo_token: None,
+                payload_json: serde_json::to_string(&rep).ok(),
+                protocol_version: IPC_PROTOCOL_VERSION,
+            }
+        }
+        Err(err) => ipc_err(format!("stop aborted: {err}")),
+    }
+}
+
+fn handle_uninstall_purge(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    paths: &AppPaths,
+    store_base: &PathBuf,
+    purge_store: bool,
+    confirmed_yes: bool,
+    shutdown: &Arc<AtomicBool>,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("uninstall/purge requires explicit confirmation");
+    }
+    let reverted = db
+        .lock()
+        .ok()
+        .and_then(|g| revert_env_changes(&g).ok())
+        .unwrap_or(0);
+    let _ = uninstall_autostart();
+    let mut removed = Vec::new();
+    if purge_store && store_base.exists() && fs::remove_dir_all(store_base).is_ok() {
+        removed.push(store_base.display().to_string());
+    }
+    if paths.config_file.exists() && fs::remove_file(&paths.config_file).is_ok() {
+        removed.push(paths.config_file.display().to_string());
+    }
+    state.push_event("uninstall_purge", format!("reverted={reverted}"));
+    shutdown.store(true, Ordering::Relaxed);
+    IpcResponse::ActionOk {
+        kind: "uninstall_purge".to_string(),
+        summary: format!(
+            "Reverted {reverted} shell env edit(s); removed: {}",
+            if removed.is_empty() {
+                "none".to_string()
+            } else {
+                removed.join(", ")
+            }
+        ),
+        undo_token: None,
+        payload_json: None,
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
 }
 
 fn build_status_response(

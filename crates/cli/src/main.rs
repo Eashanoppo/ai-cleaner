@@ -61,8 +61,8 @@ use ai_cleaner_core::sys;
 use ai_cleaner_core::untracked::score_untracked_batch;
 use ai_cleaner_gui_bridge::{
     ConfigSnapshotDto, DbStatusDto, DoctorReportDto, ErrorDto, FilesystemDto, HashReportDto,
-    IpcRequest, IpcResponse, JsonEnvelope, LockStatusDto, ReposReportDto, SharedStatusReportDto,
-    StatusReportDto, UntrackedReportDto,
+    IpcRequest, IpcResponse, JsonEnvelope, LockStatusDto, PurgeReportDto, ReposReportDto,
+    SharedStatusReportDto, StatusReportDto, UntrackedReportDto,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -277,6 +277,15 @@ enum Commands {
         /// TCP port of the dev-server listener to stop.
         port: u16,
         /// Confirm both verification steps non-interactively after preview.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Permanently destroy local index, CAS store, and config (reverts managed env changes first).
+    Purge {
+        /// Destroy index DB, content store, and config file.
+        #[arg(long)]
+        all: bool,
+        /// Confirm permanent deletion non-interactively.
         #[arg(long)]
         yes: bool,
     },
@@ -516,6 +525,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
         } => cmd_track_push(&loaded, &dir, &account, &repo, &visibility, &branch, cli.json),
         Commands::Ports { all } => cmd_ports(&paths, &loaded, all, cli.json),
         Commands::Kill { port, yes } => cmd_kill(&paths, &loaded, port, yes, cli.json),
+        Commands::Purge { all, yes } => cmd_purge(&paths, &loaded, all, yes, cli.json),
     }
 }
 
@@ -688,7 +698,31 @@ fn cmd_doctor(
         })
         .collect();
 
-    let warnings = collect_config_warnings(loaded);
+    let mut warnings = collect_config_warnings(loaded);
+
+    // Check real scan throughput from the index DB if present to surface AV/EDR guidance.
+    let mut av_throttling_suspected = false;
+    if paths.db_file.exists() {
+        if let Ok(db) = IndexDb::open(&paths.db_file) {
+            if let Ok((files_seen, started_at, finished_at)) = db.connection().query_row(
+                "SELECT files_seen, started_at, finished_at FROM scans WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1;",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            ) {
+                let elapsed_s = (finished_at - started_at).max(0);
+                if files_seen >= 200 && elapsed_s > 0 {
+                    let fps = (files_seen as f64) / (elapsed_s as f64);
+                    if fps < 500.0 {
+                        av_throttling_suspected = true;
+                        warnings.push(format!(
+                            "last scan averaged {fps:.0} files/s — real-time AV/EDR scanning may be throttling throughput; see docs/AV-EXCLUSIONS.md"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let av_exclusion_doc = "docs/AV-EXCLUSIONS.md".to_string();
 
     let report = DoctorReportDto {
         os_name,
@@ -700,6 +734,8 @@ fn cmd_doctor(
         data_dir_fs,
         lock: lock_dto,
         filesystems,
+        av_throttling_suspected,
+        av_exclusion_doc,
     };
 
     if json {
@@ -738,8 +774,103 @@ fn cmd_doctor(
         for w in &warnings {
             println!("warning: {w}");
         }
+        println!("AV exclusion guide : {}", report.av_exclusion_doc);
+        if report.av_throttling_suspected {
+            println!("AV throttling      : SUSPECTED (review {})", report.av_exclusion_doc);
+        }
     }
 
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_purge(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    all: bool,
+    yes: bool,
+    json: bool,
+) -> Result<u8> {
+    if !all {
+        anyhow::bail!("specify --all to destroy the index, CAS store, and config");
+    }
+    let store_root = loaded.config.resolve_store_root(paths);
+    let target_paths: Vec<String> = [
+        paths.db_file.clone(),
+        store_root.clone(),
+        paths.config_file.clone(),
+        paths.ipc_addr_file.clone(),
+        paths.lock_file.clone(),
+    ]
+    .into_iter()
+    .map(|p| p.display().to_string())
+    .collect();
+
+    if !yes {
+        let dto = PurgeReportDto {
+            dry_run: true,
+            purged: false,
+            env_files_reverted: 0,
+            removed_paths: Vec::new(),
+            target_paths,
+        };
+        if json {
+            let env = JsonEnvelope::new(
+                "purge",
+                dto,
+                vec!["confirmation required: re-run with --all --yes to permanently delete".to_string()],
+            );
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("AI-Cleaner Purge (DRY-RUN — confirmation required)");
+            println!("The following local paths would be permanently deleted:");
+            for p in &dto.target_paths {
+                println!("  {p}");
+            }
+            println!("\nRe-run with `ai-cleaner purge --all --yes` to revert managed env edits and purge.");
+        }
+        return Ok(EXIT_PRECONDITION);
+    }
+
+    let env_files_reverted = if paths.db_file.exists() {
+        IndexDb::open(&paths.db_file)
+            .ok()
+            .and_then(|db| revert_env_changes(&db).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut removed_paths = Vec::new();
+    for p in [&paths.db_file, &paths.config_file, &paths.ipc_addr_file, &paths.lock_file] {
+        if p.exists() {
+            fs::remove_file(p).with_context(|| format!("failed removing {}", p.display()))?;
+            removed_paths.push(p.display().to_string());
+        }
+    }
+    if store_root.exists() {
+        fs::remove_dir_all(&store_root)
+            .with_context(|| format!("failed removing store {}", store_root.display()))?;
+        removed_paths.push(store_root.display().to_string());
+    }
+
+    let dto = PurgeReportDto {
+        dry_run: false,
+        purged: true,
+        env_files_reverted,
+        removed_paths,
+        target_paths,
+    };
+    if json {
+        let env = JsonEnvelope::new("purge", dto, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Purged AI-Cleaner local data (reverted {env_files_reverted} env file(s)):"
+        );
+        for p in &dto.removed_paths {
+            println!("  removed: {p}");
+        }
+    }
     Ok(EXIT_SUCCESS)
 }
 

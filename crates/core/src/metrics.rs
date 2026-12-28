@@ -5,7 +5,7 @@
 //! so shared hard links are counted exactly once.
 //!
 //! - `apparent_bytes`     = `sum(st_size)`
-//! - `allocated_bytes`    = `sum(st_blocks * 512)` [Unix] / `AllocationSize` [Windows]
+//! - `allocated_bytes`    = `sum(st_blocks * 512)` (Unix) / `AllocationSize` (Windows)
 //! - `unique_inode_bytes` = `sum` over distinct `(fs_id, inode)` of `allocated_bytes`
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`).

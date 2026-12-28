@@ -1,0 +1,36 @@
+name: Mutation Testing (Safety Core)
+
+on:
+  schedule:
+    - cron: "0 6 * * 0" # Weekly Sunday 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: cargo-mutants (store, planner, journal, prune, symlink policy)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+      - name: Run scoped mutation testing
+        run: |
+          cargo mutants \
+            --package ai-cleaner-core \
+            --file crates/core/src/store/mod.rs \
+            --file crates/core/src/store/blobs.rs \
+            --file crates/core/src/store/journal.rs \
+            --file crates/core/src/store/planner.rs \
+            --file crates/core/src/prune.rs \
+            --file crates/core/src/dedupe.rs \
+            --timeout 120 \
+            -- --locked
+      - name: Upload mutation outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-mutants-outcomes
+          path: mutants.out/
