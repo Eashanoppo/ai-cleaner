@@ -6,9 +6,14 @@
 //! invariants. All remaining modules enforce `#![forbid(unsafe_code)]`.
 
 #![allow(unsafe_code)]
+// This is the ONLY module permitted to contain `unsafe`. Every `unsafe` block
+// here must carry a `// SAFETY:` comment naming the invariant that makes it
+// sound (pointer validity, buffer length, NUL termination, lifetime).
+// CI fails the build if `unsafe` appears anywhere else.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -1719,6 +1724,19 @@ pub fn is_process_elevated() -> bool {
     imp::is_process_elevated()
 }
 
+/// Return the real OS user ID (`getuid()`) on Unix, or `None` on non-Unix.
+pub fn current_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: `getuid()` is a trivial thread-safe POSIX syscall with no pointer arguments.
+        Some(unsafe { libc::getuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// On Windows, check `HKLM\...\FileSystem\LongPathsEnabled`. Returns `None` on non-Windows.
 pub fn are_long_paths_enabled() -> Option<bool> {
     #[cfg(target_os = "windows")]
@@ -1760,4 +1778,74 @@ pub fn snapshot_baseline_cursor(root_path: &Path) -> Option<IncrementalCursor> {
 pub fn os_long_version() -> String {
     sysinfo::System::long_os_version()
         .unwrap_or_else(|_| std::env::consts::OS.to_string())
+}
+
+static RENAME_DURABLE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of completed `rename_durable` calls in this process (used for runtime
+/// path verification without source grepping).
+pub fn rename_durable_call_count() -> u64 {
+    RENAME_DURABLE_CALLS.load(Ordering::Relaxed)
+}
+
+/// Rename `src` to `dst` and make the directory entry durable.
+///
+/// POSIX: `fs::rename` is atomic within one filesystem; fsync the parent
+/// directory afterwards so the new name survives a power loss.
+/// Windows: `std::fs::rename` calls `MoveFileExW` WITHOUT
+/// `MOVEFILE_WRITE_THROUGH`, so NTFS may return before the rename is on disk.
+/// We call `MoveFileExW` directly with the write-through flag.
+pub fn rename_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let ext_src = crate::long_path::to_extended_path(src);
+        let ext_dst = crate::long_path::to_extended_path(dst);
+        // NUL-terminated UTF-16 buffers, both live for the duration of the call.
+        let s: Vec<u16> = ext_src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let d: Vec<u16> = ext_dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: both pointers reference valid NUL-terminated UTF-16 buffers
+        // created above; MoveFileExW does not retain them beyond the call.
+        let ok = unsafe {
+            MoveFileExW(
+                s.as_ptr(),
+                d.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // Flush the file's own data. NTFS journals the directory change, so
+        // there is no separate directory-fsync step on Windows.
+        // Windows FlushFileBuffers (called by `sync_all`) requires write access
+        // (`GENERIC_WRITE`), unlike POSIX `fsync` on a read-only fd.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ext_dst)?
+            .sync_all()?;
+        RENAME_DURABLE_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::fs::{self, File};
+        fs::rename(src, dst)?;
+        // The rename itself is atomic, but its durability depends on the
+        // parent directory being flushed. Opening a directory read-only and
+        // calling sync_all is the documented POSIX way to do that.
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        File::open(&parent)?.sync_all()?;
+        RENAME_DURABLE_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
 }

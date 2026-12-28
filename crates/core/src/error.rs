@@ -4,6 +4,8 @@
 //! describing what failed and why. No error is ever swallowed or turned into a
 //! fake success.
 
+#![forbid(unsafe_code)]
+
 use std::fmt;
 use std::path::PathBuf;
 

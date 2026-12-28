@@ -56,28 +56,9 @@ jobs:
         run: cargo test --locked --target ${{ matrix.target }}
       - name: Explicit skip notice (windows-arm64 cross-compile on x64 runner)
         if: matrix.label == 'windows-arm64'
-        run: echo "EXPLICIT SKIP: runtime tests on aarch64-pc-windows-msvc skipped on x64 hosted runner (cross-compiled only)"
+        run: 'echo "EXPLICIT SKIP: runtime tests on aarch64-pc-windows-msvc skipped on x64 hosted runner (cross-compiled only)"'
       - name: Doc check (no warnings)
         run: cargo doc --no-deps --locked --target ${{ matrix.target }}
-      - name: Check Tauri security config (no eval, no shell, strict CSP)
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json, pathlib
-          conf = json.loads(pathlib.Path("gui/src-tauri/tauri.conf.json").read_text())
-          app = conf.get("app", {})
-          assert app.get("withGlobalTauri") is False, "withGlobalTauri must be false"
-          sec = app.get("security", {})
-          assert sec.get("freezePrototype") is True, "freezePrototype must be true"
-          csp = sec.get("csp", "")
-          assert "default-src 'self'" in csp, f"CSP missing default-src 'self': {csp}"
-          assert "unsafe-eval" not in csp and "eval" not in csp, f"CSP allows eval: {csp}"
-          cap = json.loads(pathlib.Path("gui/src-tauri/capabilities/default.json").read_text())
-          for perm in cap.get("permissions", []):
-              assert "shell" not in perm.lower(), f"shell capability forbidden: {perm}"
-              assert "fs:" not in perm.lower(), f"arbitrary fs capability forbidden: {perm}"
-          print("Tauri security posture assertions PASSED")
-          PY
 
   filesystem-matrix-linux:
     name: Linux FS Matrix (ext4 / btrfs / xfs)
@@ -140,6 +121,39 @@ jobs:
             diskpart /s $scriptPath | Out-Null
             Remove-Item -Force -ErrorAction SilentlyContinue $vhdx, $scriptPath
           }
+
+  unsafe-boundary:
+    name: Unsafe boundary (audited FFI only)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if unsafe appears outside the audited FFI module
+        shell: bash
+        run: python3 .github/workflows/unsafe_gate.py
+      - name: Retired repository name must not reappear
+        shell: bash
+        run: |
+          if grep -rn "messy-cleaner\|messy_cleaner\|MessyCleaner\|Messy Cleaner" \
+               --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules \
+               --exclude=ci.yml --exclude=new_rules.md .; then
+            echo "ERROR: retired name found; the product is ai-cleaner"
+            exit 1
+          fi
+          echo "naming consistent"
+      - name: Desktop GUI must not live in the open-source repository
+        shell: bash
+        run: |
+          if [ -d gui ]; then
+            echo "ERROR: gui/ is separately licensed and must not be in this repo"
+            exit 1
+          fi
+          echo "license boundary intact"
+      - name: License declared consistently
+        shell: bash
+        run: |
+          test -f LICENSE
+          grep -q 'license = "Apache-2.0 OR MIT"' Cargo.toml
+          echo "license consistent"
 
   supply-chain:
     name: Supply Chain (cargo-deny)

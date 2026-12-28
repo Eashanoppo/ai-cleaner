@@ -2937,3 +2937,15 @@ fn draw_tui(frame: &mut Frame<'_>, snap: &TuiSnapshot) {
     let footer = Paragraph::new("q / Esc: quit");
     frame.render_widget(footer, chunks[3]);
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn product_identity_is_consistent() {
+        // The binary name, the package name, and the data directory must agree.
+        // These are read from the build, not hardcoded, so a rename fails here
+        // instead of in a user's home directory.
+        assert_eq!(env!("CARGO_PKG_NAME"), "ai-cleaner-cli");
+        assert_eq!(env!("CARGO_BIN_NAME"), "ai-cleaner");
+    }
+}

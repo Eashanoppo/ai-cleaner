@@ -5,6 +5,12 @@ Every public release binary must be signed, verified, accompanied by checksums a
 > **Reality note:** In the current development environment, no EV certificate, Apple Developer ID credentials, `minisign` private key, or `signtool` / `cargo-deny` / `cargo-audit` / `cargo-cyclonedx` binaries are installed. No binary built here is signed. The exact commands below are the authoritative CI/release procedure once signing secrets are provisioned.
 
 ## 1. Prerequisites
+- Repository name: `ai-cleaner` (all release artifacts and checksums publish under the `ai-cleaner` product name; existing clones of the retired repository URL redirect automatically via GitHub).
+- Release artifact naming:
+  - CLI binary: `ai-cleaner` (Windows: `ai-cleaner.exe`)
+  - Daemon binary: `ai-cleaner-daemon` (Windows: `ai-cleaner-daemon.exe`)
+  - Desktop shell & installers: `ai-cleaner-desktop` (Windows: `ai-cleaner-desktop.exe`, `AI-Cleaner_<version>_<arch>.msi`; macOS: `AI-Cleaner.app`, `AI-Cleaner.dmg`; Linux: `ai-cleaner-desktop*.AppImage`)
+  - Metadata & SBOM: `SHA256SUMS`, `SHA256SUMS.minisig`, `ai-cleaner.cdx.json`
 - Pinned toolchain from `rust-toolchain.toml` (`cargo build --release --locked`).
 - Secrets stored exclusively in CI protected environments / hardware tokens (never committed to git):
   - Windows EV certificate (HSM / Azure Trusted Signing / SafeNet token)

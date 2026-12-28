@@ -13,6 +13,10 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 
 [workspace.lints.rust]
+# NOT "forbid": the audited FFI module must be able to opt in with
+# `#![allow(unsafe_code)]`. `forbid` cannot be relaxed at module level, which
+# would make the FFI uncompilable. The boundary is enforced in CI instead —
+# see .github/workflows/ci.yml, job `unsafe-boundary`.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

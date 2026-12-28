@@ -1,3 +1,13 @@
+# Licensing
+
+The AI-Cleaner command-line engine and core library are licensed under either
+Apache-2.0 or MIT, at your option (see LICENSE).
+
+The AI-Cleaner desktop application is NOT part of this repository and is
+licensed separately under a commercial license. It is not free software.
+
+---
+
 MIT License
 
 Copyright (c) 2026 Golam Morshed Eashan

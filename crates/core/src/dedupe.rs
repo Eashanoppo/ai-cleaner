@@ -580,7 +580,7 @@ where
         });
     }
 
-    journal.flush_and_sync()?;
+    journal.commit()?;
     if !cancelled {
         meta_db.mark_batch_verified(&plan.batch_id)?;
     }
@@ -626,6 +626,8 @@ where
         Some(unix_now_secs()),
         &stats_json,
     )?;
+
+    journal.commit()?;
 
     Ok(DedupeRunReport {
         dry_run: false,
@@ -1075,7 +1077,7 @@ pub fn undo_batch(
         }
     }
 
-    journal.flush_and_sync()?;
+    journal.commit()?;
     Ok(report)
 }
 

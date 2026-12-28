@@ -4,9 +4,9 @@
 //! Store placement (Prompt 3 §1):
 //! - Keyed by the real OS filesystem identity (`device_hex`, including btrfs subvolume ID),
 //!   on the SAME filesystem as the projects it serves.
-//! - Windows: `%ProgramData%\AI-Cleaner\store\<fs_id>\` (or `<mount>\AI-Cleaner\store\<fs_id>\`
+//! - Windows: `%ProgramData%\AI-Cleaner\store\<fs_id>\` (or `<mount>\ProgramData\AI-Cleaner\store\<fs_id>\`
 //!   when serving a project on a different volume).
-//! - Linux:   `$XDG_DATA_HOME/ai-cleaner/store/<fs_id>/`
+//! - Linux:   `$XDG_DATA_HOME/ai-cleaner/store/<fs_id>/` (or `<mount>/.local/share/ai-cleaner/store/<fs_id>/`)
 //! - macOS:   `~/Library/Application Support/AI-Cleaner/store/<fs_id>/`
 //! - Never at a drive/filesystem root; always self-excluded from scans.
 //!
@@ -147,6 +147,53 @@ pub struct ContentStore {
     meta_db_path: PathBuf,
 }
 
+/// Store base for a project whose filesystem does not hold the user's data
+/// directory. A hard link cannot cross a filesystem, so the store must live on
+/// the project's own filesystem. Use the platform's standard per-user
+/// application-data location beneath the mount point rather than inventing a
+/// bespoke dot-directory at the top of the volume.
+pub fn fallback_store_base(mount_point: &Path) -> PathBuf {
+    let mount = strip_extended_prefix(mount_point);
+    if cfg!(target_os = "windows") {
+        mount.join("ProgramData").join("AI-Cleaner").join("store")
+    } else {
+        mount
+            .join(".local")
+            .join("share")
+            .join("ai-cleaner")
+            .join("store")
+    }
+}
+
+/// Refuse to use a store location we cannot actually write to, or that another
+/// user owns. Failing here is far better than failing mid-dedupe.
+pub fn ensure_writable_store_base(base: &Path) -> Result<()> {
+    fs::create_dir_all(base).map_err(|e| CleanerError::io(base, e))?;
+    let probe = base.join(format!(".write-probe-{}", std::process::id()));
+    fs::write(&probe, b"probe").map_err(|e| CleanerError::io(&probe, e))?;
+    let st = fs::metadata(&probe).map_err(|e| CleanerError::io(&probe, e))?;
+    let _ = fs::remove_file(&probe);
+    // Ownership: on Unix, refuse a store owned by a different uid, because the
+    // daemon later has to write blobs and quarantine directories there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = sys::current_uid() {
+            if st.uid() != uid {
+                return Err(CleanerError::Config(format!(
+                    "store directory is owned by uid {} but this process runs as uid {}; \
+                     refusing to use a store we do not own",
+                    st.uid(),
+                    uid
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = st;
+    Ok(())
+}
+
 impl ContentStore {
     /// Construct a store rooted at `<store_base>/<device_hex>`.
     /// Never places a store directly at a drive or filesystem root.
@@ -178,15 +225,7 @@ impl ContentStore {
             {
                 strip_extended_prefix(store_base)
             }
-            _ => {
-                // Place on the target project's own filesystem mount, never at the root itself.
-                let mount = strip_extended_prefix(&project_fs.mount_point);
-                if cfg!(target_os = "windows") {
-                    mount.join("AI-Cleaner").join("store")
-                } else {
-                    mount.join(".ai-cleaner").join("store")
-                }
-            }
+            _ => fallback_store_base(&project_fs.mount_point),
         };
 
         let candidate = Self::for_filesystem(&chosen_base, &project_fs.device_hex);
@@ -196,6 +235,7 @@ impl ContentStore {
                 candidate.root.display()
             )));
         }
+        ensure_writable_store_base(&chosen_base)?;
         Ok(candidate)
     }
 

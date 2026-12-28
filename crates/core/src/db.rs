@@ -3,6 +3,8 @@
 //! Safety Constitution S3: No column ever stores file contents, private keys,
 //! or access tokens. Only paths, sizes, hashes, metadata, and finding fingerprints.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

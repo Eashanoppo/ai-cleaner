@@ -186,6 +186,15 @@ impl WriteAheadJournal {
         }
     }
 
+    /// Flush every buffered entry and fsync the journal.
+    ///
+    /// Call at every batch boundary — after the last `enqueue` of a batch and
+    /// before returning a report that claims the batch completed. `flush_and_sync`
+    /// returns 0 when nothing is pending, so calling this twice is harmless.
+    pub fn commit(&mut self) -> Result<usize> {
+        self.flush_and_sync()
+    }
+
     /// Flush all buffered entries and perform a single `sync_all()` (`fsync`).
     /// Must be called before the first atomic rename in a commit boundary.
     pub fn flush_and_sync(&mut self) -> Result<usize> {
@@ -319,7 +328,7 @@ impl WriteAheadJournal {
                 report.rolled_back += 1;
             }
         }
-        journal.flush_and_sync()?;
+        journal.commit()?;
         report.batches_affected = batches.into_iter().collect();
         Ok(report)
     }
@@ -419,7 +428,7 @@ impl WriteAheadJournal {
                 .map_err(|e| CleanerError::io(&tmp_path, e))?;
         }
 
-        fs::rename(&tmp_path, path).map_err(|e| {
+        crate::sys::rename_durable(&tmp_path, path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
             CleanerError::io(path, e)
         })?;
@@ -444,6 +453,19 @@ impl WriteAheadJournal {
 
 impl Drop for WriteAheadJournal {
     fn drop(&mut self) {
-        let _ = self.flush_and_sync();
+        // A journal whose buffered entries were never committed would report a
+        // batch as done while its records are absent from disk. Dropping the
+        // handle flushes whatever remains; a failure is logged because Drop
+        // cannot return an error, and the caller's `commit` result is the
+        // authoritative one.
+        if !self.pending.is_empty() {
+            if let Err(e) = self.flush_and_sync() {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "journal flush failed during drop"
+                );
+            }
+        }
     }
 }

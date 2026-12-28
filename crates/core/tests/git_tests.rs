@@ -227,7 +227,7 @@ fn injection_payloads_are_rejected_in_branch_repo_and_remote_url() {
 
     assert!(validate_repo_name("-evil").is_err());
     assert!(validate_repo_name("a/b").is_err());
-    assert!(validate_repo_name("messy-cleaner_2").is_ok());
+    assert!(validate_repo_name("ai-cleaner_2").is_ok());
 
     assert!(validate_remote_url("-oProxyCommand=bad").is_err());
     assert!(validate_remote_url("file:///etc/passwd").is_err());

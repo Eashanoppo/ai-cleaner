@@ -10,6 +10,8 @@
 //! from the OS process table AND no heartbeat has been recorded for at least
 //! `STALE_LOCK_HEARTBEAT_SECS` (60 seconds).
 
+#![forbid(unsafe_code)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

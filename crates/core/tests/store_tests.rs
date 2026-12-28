@@ -18,7 +18,8 @@ use ai_cleaner_core::fs_identity::{self, FilesystemInfo, LinkProbeOutcome};
 use ai_cleaner_core::hasher::HashCache;
 use ai_cleaner_core::metrics::InodeKey;
 use ai_cleaner_core::store::blobs::{
-    select_or_create_shard, shard_threshold_for_fs, NTFS_SHARD_LINK_THRESHOLD,
+    hash_file_blake3, ingest_copy_verified, restore_private_copy, select_or_create_shard,
+    shard_threshold_for_fs, verify_file_blake3, NTFS_SHARD_LINK_THRESHOLD,
 };
 use ai_cleaner_core::store::journal::{JournalEntry, JournalPhase, WriteAheadJournal};
 use ai_cleaner_core::store::planner::{
@@ -130,6 +131,7 @@ fn journal_compaction_refuses_incomplete_batch_and_prunes_verified_done_batch() 
         ))
         .unwrap();
     journal.flush_and_sync().unwrap();
+    drop(journal);
 
     let mut verified = BTreeSet::new();
     verified.insert("batch-done".to_string());
@@ -510,4 +512,79 @@ fn store_gc_respects_unrestored_manifests_and_vacuum_cleans_quarantine() {
     let ver = store.verify_all().unwrap();
     assert_eq!(ver.blobs_verified, 1);
     assert!(ver.issues.is_empty());
+}
+
+#[test]
+fn rename_durable_moves_file_and_preserves_content_hash() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("staged.tmp");
+    let dst = dir.path().join("published.bin");
+    fs::write(&src, b"durable blob payload 0123456789\n").unwrap();
+
+    let (expected_hash, expected_len) = hash_file_blake3(&src).unwrap();
+    sys::rename_durable(&src, &dst).unwrap();
+
+    assert!(!src.exists(), "source temp file must no longer exist");
+    assert!(dst.exists(), "destination file must exist after rename_durable");
+    let (actual_hash, actual_len) = hash_file_blake3(&dst).unwrap();
+    assert_eq!(actual_len, expected_len);
+    assert_eq!(actual_hash, expected_hash);
+}
+
+#[test]
+fn ingest_copy_verified_produces_durable_blob_surviving_parent_reopen() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("source.js");
+    fs::write(&src, b"export const durable = 'yes';\n").unwrap();
+    let (expected_hash, expected_len) = hash_file_blake3(&src).unwrap();
+
+    let blobs_dir = dir.path().join("store").join("blobs");
+    let dest = blobs_dir.join(&expected_hash[..2]).join(&expected_hash);
+
+    let (actual_hash, actual_len) =
+        ingest_copy_verified(&src, &blobs_dir, &dest, Some(&expected_hash)).unwrap();
+    assert_eq!(actual_hash, expected_hash);
+    assert_eq!(actual_len, expected_len);
+
+    // Parent directory must be openable and contain the published blob entry by name.
+    let parent = dest.parent().unwrap();
+    let names: Vec<String> = fs::read_dir(parent)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == &expected_hash),
+        "blob entry {expected_hash} must appear in parent directory {parent:?}"
+    );
+    verify_file_blake3(&dest, &expected_hash).unwrap();
+}
+
+#[test]
+fn ingest_copy_verified_and_restore_exercise_rename_durable_path() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("input.js");
+    fs::write(&src, b"console.log('must use rename_durable');\n").unwrap();
+    let (expected_hash, expected_len) = hash_file_blake3(&src).unwrap();
+
+    let blobs_dir = dir.path().join("store").join("blobs");
+    let dest = blobs_dir.join(&expected_hash[..2]).join(&expected_hash);
+
+    let before_ingest = sys::rename_durable_call_count();
+    ingest_copy_verified(&src, &blobs_dir, &dest, Some(&expected_hash)).unwrap();
+    let after_ingest = sys::rename_durable_call_count();
+    assert!(
+        after_ingest > before_ingest,
+        "ingest_copy_verified must execute sys::rename_durable (before={before_ingest}, after={after_ingest})"
+    );
+
+    let restored = dir.path().join("restored.js");
+    let before_restore = sys::rename_durable_call_count();
+    let restored_len = restore_private_copy(&dest, &expected_hash, &restored).unwrap();
+    let after_restore = sys::rename_durable_call_count();
+    assert_eq!(restored_len, expected_len);
+    assert!(
+        after_restore > before_restore,
+        "restore_private_copy must execute sys::rename_durable (before={before_restore}, after={after_restore})"
+    );
 }

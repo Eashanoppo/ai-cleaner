@@ -1,4 +1,4 @@
-//! Security, privacy, and release posture verification tests (Prompt 9).
+//! Security, privacy, licensing boundary, and release posture verification tests.
 
 use std::fs;
 use std::path::Path;
@@ -14,55 +14,35 @@ fn repo_root() -> &'static Path {
 }
 
 #[test]
-fn tauri_config_enforces_strict_csp_and_hardening() {
-    let conf_path = repo_root().join("gui/src-tauri/tauri.conf.json");
-    let raw = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
-
-    let app = &json["app"];
-    assert_eq!(
-        app["withGlobalTauri"].as_bool(),
-        Some(false),
-        "app.withGlobalTauri must be false"
-    );
-    assert_eq!(
-        app["security"]["freezePrototype"].as_bool(),
-        Some(true),
-        "app.security.freezePrototype must be true"
-    );
-    let csp = app["security"]["csp"].as_str().expect("CSP string present");
+fn open_source_repo_excludes_commercial_gui_and_declares_license() {
+    let root = repo_root();
     assert!(
-        csp.contains("default-src 'self'"),
-        "CSP must enforce default-src 'self': {csp}"
+        !root.join("gui").exists(),
+        "gui/ is separately licensed commercially and must not live in the open-source repo"
+    );
+
+    let license = fs::read_to_string(root.join("LICENSE")).expect("read LICENSE");
+    assert!(
+        license.contains("Apache-2.0 or MIT"),
+        "LICENSE must clarify Apache-2.0 or MIT coverage for the CLI/core"
     );
     assert!(
-        !csp.contains("unsafe-eval") && !csp.contains("eval"),
-        "CSP must forbid eval: {csp}"
+        license.contains("NOT part of this repository"),
+        "LICENSE must state that the commercial desktop app is outside this repo"
     );
-}
 
-#[test]
-fn tauri_capabilities_forbid_shell_and_arbitrary_fs() {
-    let cap_path = repo_root().join("gui/src-tauri/capabilities/default.json");
-    let raw = fs::read_to_string(&cap_path).expect("read capabilities/default.json");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse capabilities JSON");
-
-    let windows = json["windows"].as_array().expect("windows allowlist array");
-    assert_eq!(windows.len(), 1);
-    assert_eq!(windows[0].as_str(), Some("main"));
-
-    let perms = json["permissions"].as_array().expect("permissions array");
-    for perm in perms {
-        let s = perm.as_str().unwrap_or_default().to_ascii_lowercase();
-        assert!(!s.contains("shell"), "shell capability forbidden: {s}");
-        assert!(!s.starts_with("fs:"), "arbitrary fs capability forbidden: {s}");
-    }
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo_toml.contains(r#"license = "Apache-2.0 OR MIT""#),
+        "Cargo.toml workspace license must remain Apache-2.0 OR MIT"
+    );
 }
 
 #[test]
 fn required_security_and_release_artifacts_exist() {
     let root = repo_root();
     for rel in [
+        "LICENSE",
         "docs/SECURITY-THREAT-MODEL.md",
         "docs/RELEASE.md",
         "docs/AV-EXCLUSIONS.md",
@@ -96,11 +76,9 @@ fn no_token_shaped_string_appears_in_redacted_logs_or_docs() {
         );
     }
 
-    // Verify no real token prefix + long body sits inside shipped config/CI files.
+    // Verify no real token prefix sits inside shipped config/CI files.
     let root = repo_root();
     for rel in [
-        "gui/src-tauri/tauri.conf.json",
-        "gui/src-tauri/capabilities/default.json",
         "deny.toml",
         "rust-toolchain.toml",
         ".github/workflows/ci.yml",

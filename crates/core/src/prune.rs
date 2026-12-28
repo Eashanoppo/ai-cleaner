@@ -495,9 +495,11 @@ pub fn prune_project(
         )?;
     }
 
-    journal.flush_and_sync()?;
+    journal.commit()?;
     meta_db.mark_batch_verified(&manifest_id)?;
     db.mark_project_hibernated(project_id, now, &manifest_id)?;
+
+    journal.commit()?;
 
     Ok(PruneRunReport {
         dry_run: false,

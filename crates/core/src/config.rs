@@ -5,6 +5,8 @@
 //! If the config file is missing or malformed, safe defaults are loaded and a
 //! warning is emitted instead of crashing.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

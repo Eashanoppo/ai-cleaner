@@ -8,6 +8,8 @@
 //! Because `inode` is part of the cache key, the old entry is guaranteed not to
 //! match after the swap — invalidation is automatic without manual purging.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;

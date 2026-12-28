@@ -153,7 +153,7 @@ pub fn ingest_copy_verified(
     }
 
     // IMPORTANT: Do NOT set read-only bits on `tmp_path` or `dest` (Prompt 3 §2).
-    fs::rename(&tmp_path, dest).map_err(|e| {
+    sys::rename_durable(&tmp_path, dest).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         CleanerError::io(dest, e)
     })?;
@@ -337,8 +337,8 @@ pub fn restore_private_copy(blob_path: &Path, digest_hex: &str, target: &Path) -
         });
     }
 
-    // Atomic replacement on the same filesystem.
-    fs::rename(&tmp_target, &ext_target).map_err(|e| {
+    // Atomic durable replacement on the same filesystem.
+    sys::rename_durable(&tmp_target, &ext_target).map_err(|e| {
         let _ = fs::remove_file(&tmp_target);
         CleanerError::io(target, e)
     })?;
