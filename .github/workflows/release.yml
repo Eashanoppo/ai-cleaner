@@ -7,8 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,6 +16,8 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +32,7 @@ jobs:
             os: macos-14
             archive_ext: tar.gz
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
             archive_ext: tar.gz
     steps:
       - uses: actions/checkout@v4
@@ -49,11 +50,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
           $stage = "stage-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\ai-cleaner.exe" "$stage\"
           Copy-Item "target\${{ matrix.target }}\release\ai-cleaner-daemon.exe" "$stage\"
           Copy-Item "LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "README.md" "$stage\"
-          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $archive = "dist\ai-cleaner-$tag-${{ matrix.target }}.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $archive -Force
 
@@ -80,6 +80,10 @@ jobs:
     name: SBOM, Checksums, Provenance & Release
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -91,27 +95,35 @@ jobs:
           merge-multiple: true
 
       - name: Generate CycloneDX SBOM
+        shell: bash
         run: |
+          set -euo pipefail
           cargo install cargo-cyclonedx --locked
           cargo cyclonedx --manifest-path crates/cli/Cargo.toml --format json --locked
           cp crates/cli/bom.json dist/ai-cleaner.cdx.json
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist
+        shell: bash
         run: |
           set -euo pipefail
           sha256sum *.zip *.tar.gz ai-cleaner.cdx.json > SHA256SUMS.txt
 
       - name: Optional minisign signature
-        if: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
         env:
           MINISIGN_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        shell: bash
         run: |
           set -euo pipefail
+          if [ -z "${MINISIGN_KEY}" ]; then
+            echo "EXPLICIT SKIP: MINISIGN_SECRET_KEY secret is not configured"
+            exit 0
+          fi
           sudo apt-get update && sudo apt-get install -y minisign
+          umask 077
           printf "%s\n" "$MINISIGN_KEY" > /tmp/minisign.key
+          trap 'rm -f /tmp/minisign.key' EXIT
           minisign -Sm dist/SHA256SUMS.txt -s /tmp/minisign.key
-          rm -f /tmp/minisign.key
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
@@ -121,6 +133,7 @@ jobs:
             dist/*.tar.gz
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

@@ -38,15 +38,15 @@ jobs:
           - label: macos-14-arm64
             os: macos-14
             target: aarch64-apple-darwin
-          - label: macos-13-x64
-            os: macos-13
+          - label: macos-15-intel-x64
+            os: macos-15-intel
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - name: Ensure Rust target installed
         run: rustup target add ${{ matrix.target }}
       - name: Format check
-        run: cargo fmt --check
+        run: cargo fmt --all -- --check
       - name: Clippy (--all-targets -D warnings)
         run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Build (--locked)
@@ -170,21 +170,36 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check advisories licenses bans sources
+          command: check
           arguments: --locked
+          command-arguments: advisories licenses bans sources
 
   verify-release-signatures:
     name: Verify Release Signatures
     if: github.event_name == 'release'
     runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      IS_PRERELEASE: ${{ github.event.release.prerelease }}
     steps:
       - uses: actions/checkout@v4
-      - name: Fail if any Windows release artifact is unsigned
+      - name: Download release archives and verify Windows Authenticode signatures
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:IS_PRERELEASE -eq "true") {
+            Write-Host "EXPLICIT SKIP: Authenticode signature enforcement awaits signing secrets on prerelease $env:RELEASE_TAG"
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
+          gh release download $env:RELEASE_TAG --pattern "*.zip" --dir "dist-release"
+          Get-ChildItem -Path "dist-release" -Filter "*.zip" | ForEach-Object {
+            Expand-Archive -Path $_.FullName -DestinationPath (Join-Path "dist-release" $_.BaseName) -Force
+          }
           $artifacts = Get-ChildItem -Path "dist-release" -Include "*.exe","*.msi" -Recurse -ErrorAction Stop
           if ($artifacts.Count -eq 0) {
-            throw "No release artifacts found to verify"
+            throw "No Windows release artifacts found to verify for $env:RELEASE_TAG"
           }
           foreach ($art in $artifacts) {
             $sig = Get-AuthenticodeSignature -FilePath $art.FullName
