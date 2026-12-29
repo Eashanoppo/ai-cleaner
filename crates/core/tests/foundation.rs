@@ -176,7 +176,11 @@ fn db_corrupted_file_is_renamed_to_corrupt_and_rebuilt() {
     let db_path = dir.path().join("index.db");
 
     // Seed with garbage bytes so SQLite fails integrity_check / NotADatabase.
-    fs::write(&db_path, b"this is definitely not a valid sqlite database file!").unwrap();
+    fs::write(
+        &db_path,
+        b"this is definitely not a valid sqlite database file!",
+    )
+    .unwrap();
 
     let db = IndexDb::open(&db_path).unwrap();
     assert!(db.recovered_from_corrupt());
@@ -288,9 +292,17 @@ fn stale_lock_rule_requires_absent_pid_and_60s_silence() {
     };
 
     // Alive PID is never stale regardless of heartbeat age.
-    assert!(!is_stale(&meta, 2_000 + STALE_LOCK_HEARTBEAT_SECS + 100, true));
+    assert!(!is_stale(
+        &meta,
+        2_000 + STALE_LOCK_HEARTBEAT_SECS + 100,
+        true
+    ));
     // Absent PID with < 60s silence is NOT stale yet.
-    assert!(!is_stale(&meta, 2_000 + STALE_LOCK_HEARTBEAT_SECS - 1, false));
+    assert!(!is_stale(
+        &meta,
+        2_000 + STALE_LOCK_HEARTBEAT_SECS - 1,
+        false
+    ));
     // Absent PID with >= 60s silence IS stale.
     assert!(is_stale(&meta, 2_000 + STALE_LOCK_HEARTBEAT_SECS, false));
 }
@@ -357,7 +369,10 @@ fn hasher_cache_hit_miss_and_inode_swap_invalidation() {
     let key = HashCacheKey::from_path(&file_path).unwrap();
     assert!(db.get_cached_hash(&key).unwrap().is_none());
     db.put_cached_hash(&key, &digest_a).unwrap();
-    assert_eq!(db.get_cached_hash(&key).unwrap().as_deref(), Some(digest_a.as_str()));
+    assert_eq!(
+        db.get_cached_hash(&key).unwrap().as_deref(),
+        Some(digest_a.as_str())
+    );
 }
 
 #[test]

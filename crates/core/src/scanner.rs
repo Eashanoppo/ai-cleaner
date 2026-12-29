@@ -246,8 +246,7 @@ where
                     next_cursor = Some(nc);
                     if overflowed {
                         effective_mode = ScanMode::Full;
-                        let msg =
-                            "incremental journal overflowed; falling back to full walk";
+                        let msg = "incremental journal overflowed; falling back to full walk";
                         fallback_reason = Some(msg.to_string());
                         warnings.push(msg.to_string());
                     } else {
@@ -468,13 +467,7 @@ fn discover_roots_pass_a(
         let entry = match item {
             Ok(e) => e,
             Err(err) => {
-                record_jwalk_error(
-                    &err,
-                    issues,
-                    skipped_perm,
-                    skipped_vanished,
-                    skipped_long,
-                );
+                record_jwalk_error(&err, issues, skipped_perm, skipped_vanished, skipped_long);
                 continue;
             }
         };
@@ -522,7 +515,8 @@ fn collapse_nested_git_roots(mut roots: Vec<DiscoveredRoot>) -> Vec<DiscoveredRo
     for i in 0..roots.len() {
         let mut enclosed_by_git = None;
         for &git_idx in &top_git_roots {
-            if roots[i].path != roots[git_idx].path && roots[i].path.starts_with(&roots[git_idx].path)
+            if roots[i].path != roots[git_idx].path
+                && roots[i].path.starts_with(&roots[git_idx].path)
             {
                 // Keep nested worktrees/submodules with their own `.git` entry;
                 // collapse monorepo subpackages inheriting the parent `.git` into the repo root.
@@ -747,7 +741,10 @@ fn parse_remote_url(raw_url: &str) -> (Option<String>, Option<String>, Option<St
     (None, None, None)
 }
 
-fn split_host_owner_repo(host: &str, path: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn split_host_owner_repo(
+    host: &str,
+    path: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = path.trim_matches('/').trim_end_matches(".git");
     let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     if host.is_empty() || segs.len() < 2 {
@@ -797,13 +794,7 @@ fn measure_project_pass_b(
         let entry = match next {
             Ok(e) => e,
             Err(err) => {
-                record_walkdir_error(
-                    &err,
-                    issues,
-                    skipped_perm,
-                    skipped_vanished,
-                    skipped_long,
-                );
+                record_walkdir_error(&err, issues, skipped_perm, skipped_vanished, skipped_long);
                 continue;
             }
         };

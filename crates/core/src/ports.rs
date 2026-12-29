@@ -98,7 +98,16 @@ const RUNTIME_NAMES: &[&str] = &["node", "python", "python3", "ruby", "deno", "b
 
 /// Interactive shell names for parent-is-shell-in-project (+1).
 const SHELL_NAMES: &[&str] = &[
-    "bash", "zsh", "sh", "fish", "pwsh", "powershell", "cmd", "wt", "nu", "elvish",
+    "bash",
+    "zsh",
+    "sh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "wt",
+    "nu",
+    "elvish",
 ];
 
 /// Network exposure classification for a bound listener address.
@@ -236,7 +245,9 @@ pub fn inspect_raw_sockets(
 ) -> PortsReport {
     let Ok(mut sys_proc) = System::new() else {
         return PortsReport {
-            ram_note: "RAM values are approximate RSS (shared memory pages are counted per process)".to_string(),
+            ram_note:
+                "RAM values are approximate RSS (shared memory pages are counted per process)"
+                    .to_string(),
             ..Default::default()
         };
     };
@@ -254,7 +265,8 @@ pub fn inspect_raw_sockets(
     let now_secs = unix_now_secs();
 
     let mut report = PortsReport {
-        ram_note: "RAM values are approximate RSS (shared memory pages are counted per process)".to_string(),
+        ram_note: "RAM values are approximate RSS (shared memory pages are counted per process)"
+            .to_string(),
         ..Default::default()
     };
 
@@ -379,7 +391,7 @@ pub fn inspect_raw_sockets(
                     .cwd()
                     .and_then(|pc| find_matching_project(pc, known_projects))
                     .is_some();
-                if SHELL_NAMES.iter().any(|s| *s == stem) && parent_in_proj {
+                if SHELL_NAMES.contains(&stem) && parent_in_proj {
                     score += 1;
                     signals.push("parent_shell_in_project(+1)".to_string());
                 }
@@ -605,7 +617,8 @@ pub fn execute_kill_with_toctou(
     rebind_wait: Duration,
 ) -> Result<KillReport> {
     // Final hard-exclusion check right before signaling.
-    if let Some(pat) = matches_hard_excluded_pattern(&snapshot.process_name, None, &snapshot.cmdline)
+    if let Some(pat) =
+        matches_hard_excluded_pattern(&snapshot.process_name, None, &snapshot.cmdline)
     {
         return Err(CleanerError::Config(format!(
             "refusing to kill hard-excluded process matching '{pat}'"
@@ -633,8 +646,9 @@ pub fn execute_kill_with_toctou(
         // Re-check TOCTOU once more before escalating to SIGKILL / TerminateProcess.
         let (ls2, lc2) = read_live_process_identity(snapshot.pid);
         verify_toctou_against_live(snapshot, ls2, lc2.as_deref())?;
-        sys::terminate_process_force(snapshot.pid)
-            .map_err(|e| CleanerError::Config(format!("failed terminating PID {}: {e}", snapshot.pid)))?;
+        sys::terminate_process_force(snapshot.pid).map_err(|e| {
+            CleanerError::Config(format!("failed terminating PID {}: {e}", snapshot.pid))
+        })?;
         escalated_force = true;
 
         let force_deadline = Instant::now() + Duration::from_secs(2);
@@ -648,10 +662,9 @@ pub fn execute_kill_with_toctou(
     let rebind_deadline = Instant::now() + rebind_wait;
     while Instant::now() < rebind_deadline {
         let listeners = sys::list_listening_sockets();
-        if listeners
-            .iter()
-            .any(|s| s.protocol == SocketProtocol::Tcp && s.port == snapshot.port && s.pid != snapshot.pid)
-        {
+        if listeners.iter().any(|s| {
+            s.protocol == SocketProtocol::Tcp && s.port == snapshot.port && s.pid != snapshot.pid
+        }) {
             supervised_rebound = true;
             break;
         }
@@ -714,7 +727,9 @@ fn find_matching_project(cwd: &Path, known_projects: &[PathBuf]) -> Option<PathB
     let mut best: Option<&PathBuf> = None;
     for proj in known_projects {
         if cwd_starts_with(cwd, proj)
-            && best.map(|b| proj.components().count() > b.components().count()).unwrap_or(true)
+            && best
+                .map(|b| proj.components().count() > b.components().count())
+                .unwrap_or(true)
         {
             best = Some(proj);
         }
@@ -753,7 +768,7 @@ fn matches_dev_cmdline(cmdline: &str) -> bool {
 fn is_dev_runtime_name(process_name: &str) -> bool {
     let lower = process_name.to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    RUNTIME_NAMES.iter().any(|r| *r == stem)
+    RUNTIME_NAMES.contains(&stem)
 }
 
 fn collect_self_pid_tree(sys_proc: &System, self_pid: u32) -> HashSet<u32> {

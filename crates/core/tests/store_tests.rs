@@ -75,7 +75,11 @@ fn group_commit_batches_writes_without_per_file_fsync() {
     let flushed_n = journal.flush_and_sync().unwrap();
     assert_eq!(flushed_n, 25);
     assert_eq!(journal.pending_count(), 0);
-    assert_eq!(journal.fsync_count(), 1, "group commit uses 1 fsync for batch");
+    assert_eq!(
+        journal.fsync_count(),
+        1,
+        "group commit uses 1 fsync for batch"
+    );
 
     let entries = WriteAheadJournal::read_all(&jpath).unwrap();
     assert_eq!(entries.len(), 25);
@@ -223,12 +227,17 @@ fn journal_recovery_at_every_phase_and_re_run_idempotency() {
     )
     .unwrap();
     assert_eq!(rep2.incomplete_found, 0);
-    assert!(WriteAheadJournal::find_incomplete(&jpath).unwrap().is_empty());
+    assert!(WriteAheadJournal::find_incomplete(&jpath)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
 fn shard_rollover_occurs_exactly_at_threshold_with_distinct_inode() {
-    assert_eq!(shard_threshold_for_fs("NTFS"), Some(NTFS_SHARD_LINK_THRESHOLD));
+    assert_eq!(
+        shard_threshold_for_fs("NTFS"),
+        Some(NTFS_SHARD_LINK_THRESHOLD)
+    );
     assert_eq!(shard_threshold_for_fs("ext4"), None);
     assert_eq!(shard_threshold_for_fs("xfs"), None);
     assert_eq!(shard_threshold_for_fs("apfs"), None);
@@ -252,7 +261,8 @@ fn shard_rollover_occurs_exactly_at_threshold_with_distinct_inode() {
     assert_eq!(sys::query_link_count(&primary_path).unwrap(), 4);
 
     // At 4 links (< 5), primary shard 0 is selected.
-    let before_thresh = select_or_create_shard(store.blobs_dir(), &digest, Some(threshold)).unwrap();
+    let before_thresh =
+        select_or_create_shard(store.blobs_dir(), &digest, Some(threshold)).unwrap();
     assert_eq!(before_thresh.shard_index, 0);
     assert!(!before_thresh.newly_created_shard);
 
@@ -525,7 +535,10 @@ fn rename_durable_moves_file_and_preserves_content_hash() {
     sys::rename_durable(&src, &dst).unwrap();
 
     assert!(!src.exists(), "source temp file must no longer exist");
-    assert!(dst.exists(), "destination file must exist after rename_durable");
+    assert!(
+        dst.exists(),
+        "destination file must exist after rename_durable"
+    );
     let (actual_hash, actual_len) = hash_file_blake3(&dst).unwrap();
     assert_eq!(actual_len, expected_len);
     assert_eq!(actual_hash, expected_hash);

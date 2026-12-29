@@ -246,7 +246,9 @@ fn resolve_default_store_root(fallback_data_dir: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(program_data) = std::env::var_os("ProgramData") {
-            let candidate = PathBuf::from(program_data).join(APP_DIR_NAME).join(STORE_DIR_NAME);
+            let candidate = PathBuf::from(program_data)
+                .join(APP_DIR_NAME)
+                .join(STORE_DIR_NAME);
             return candidate;
         }
     }

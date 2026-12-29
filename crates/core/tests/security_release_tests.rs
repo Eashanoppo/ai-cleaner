@@ -53,7 +53,11 @@ fn required_security_and_release_artifacts_exist() {
         ".github/workflows/security-audit.yml",
     ] {
         let path = root.join(rel);
-        assert!(path.is_file(), "missing required artifact: {}", path.display());
+        assert!(
+            path.is_file(),
+            "missing required artifact: {}",
+            path.display()
+        );
     }
 }
 
@@ -65,9 +69,7 @@ fn no_token_shaped_string_appears_in_redacted_logs_or_docs() {
     let fake_gho = format!("{}{}", "gho_", "0123456789abcdef0123456789abcdef0123");
     let fake_ghu = format!("{}{}", "ghu_", "0123456789abcdef0123456789abcdef0123");
 
-    let sample_log = format!(
-        "auth failed tokens: {fake_ghp} {fake_pat} {fake_gho} {fake_ghu}"
-    );
+    let sample_log = format!("auth failed tokens: {fake_ghp} {fake_pat} {fake_gho} {fake_ghu}");
     let redacted = redact_tokens_for_log(&sample_log);
     for prefix in ["ghp_", "github_pat_", "gho_", "ghu_"] {
         assert!(

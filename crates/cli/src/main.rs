@@ -522,7 +522,15 @@ fn dispatch(cli: Cli) -> Result<u8> {
             repo,
             visibility,
             branch,
-        } => cmd_track_push(&loaded, &dir, &account, &repo, &visibility, &branch, cli.json),
+        } => cmd_track_push(
+            &loaded,
+            &dir,
+            &account,
+            &repo,
+            &visibility,
+            &branch,
+            cli.json,
+        ),
         Commands::Ports { all } => cmd_ports(&paths, &loaded, all, cli.json),
         Commands::Kill { port, yes } => cmd_kill(&paths, &loaded, port, yes, cli.json),
         Commands::Purge { all, yes } => cmd_purge(&paths, &loaded, all, yes, cli.json),
@@ -745,17 +753,17 @@ fn cmd_doctor(
         println!("OS                 : {} ({})", report.os_name, report.arch);
         println!("Elevated           : {}", report.is_elevated);
         match report.long_paths_enabled {
-            Some(v) => println!("Windows LongPaths  : {}", if v { "enabled" } else { "disabled" }),
+            Some(v) => println!(
+                "Windows LongPaths  : {}",
+                if v { "enabled" } else { "disabled" }
+            ),
             None => println!("Windows LongPaths  : n/a"),
         }
         match report.inotify_max_user_watches {
             Some(v) => println!("inotify max_watches: {v}"),
             None => println!("inotify max_watches: n/a"),
         }
-        println!(
-            "Lock ({}) : {}",
-            report.lock.path, report.lock.state
-        );
+        println!("Lock ({}) : {}", report.lock.path, report.lock.state);
         println!("Data-dir HL probe  : {:?}", report.data_dir_probe);
         println!("Mounted filesystems:");
         for fs in &report.filesystems {
@@ -776,7 +784,10 @@ fn cmd_doctor(
         }
         println!("AV exclusion guide : {}", report.av_exclusion_doc);
         if report.av_throttling_suspected {
-            println!("AV throttling      : SUSPECTED (review {})", report.av_exclusion_doc);
+            println!(
+                "AV throttling      : SUSPECTED (review {})",
+                report.av_exclusion_doc
+            );
         }
     }
 
@@ -817,7 +828,10 @@ fn cmd_purge(
             let env = JsonEnvelope::new(
                 "purge",
                 dto,
-                vec!["confirmation required: re-run with --all --yes to permanently delete".to_string()],
+                vec![
+                    "confirmation required: re-run with --all --yes to permanently delete"
+                        .to_string(),
+                ],
             );
             println!("{}", serde_json::to_string_pretty(&env)?);
         } else {
@@ -841,7 +855,12 @@ fn cmd_purge(
     };
 
     let mut removed_paths = Vec::new();
-    for p in [&paths.db_file, &paths.config_file, &paths.ipc_addr_file, &paths.lock_file] {
+    for p in [
+        &paths.db_file,
+        &paths.config_file,
+        &paths.ipc_addr_file,
+        &paths.lock_file,
+    ] {
         if p.exists() {
             fs::remove_file(p).with_context(|| format!("failed removing {}", p.display()))?;
             removed_paths.push(p.display().to_string());
@@ -864,9 +883,7 @@ fn cmd_purge(
         let env = JsonEnvelope::new("purge", dto, collect_config_warnings(loaded));
         println!("{}", serde_json::to_string_pretty(&env)?);
     } else {
-        println!(
-            "Purged AI-Cleaner local data (reverted {env_files_reverted} env file(s)):"
-        );
+        println!("Purged AI-Cleaner local data (reverted {env_files_reverted} env file(s)):");
         for p in &dto.removed_paths {
             println!("  removed: {p}");
         }
@@ -902,11 +919,7 @@ fn cmd_scan(
     };
 
     let store_root = loaded.config.resolve_store_root(paths);
-    let excluded_roots = vec![
-        paths.data_dir.clone(),
-        paths.config_dir.clone(),
-        store_root,
-    ];
+    let excluded_roots = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_root];
 
     let req = ScanRequest {
         scan_root,
@@ -980,7 +993,10 @@ fn print_scan_human(report: &ScanReport, warnings: &[String]) {
     );
     println!("Projects found      : {}", report.projects.len());
     println!("Total files         : {}", report.total_files_seen);
-    println!("apparent_bytes      : {}  (sum(st_size))", report.total_apparent_bytes);
+    println!(
+        "apparent_bytes      : {}  (sum(st_size))",
+        report.total_apparent_bytes
+    );
     println!(
         "allocated_bytes     : {}  (sum(st_blocks * 512) / AllocationSize)",
         report.total_allocated_bytes
@@ -1043,11 +1059,7 @@ fn load_projects_readonly(
     path_override: Option<&Path>,
 ) -> Result<(Vec<IndexedProjectRow>, bool, u64)> {
     let store_root = loaded.config.resolve_store_root(paths);
-    let excluded_roots = vec![
-        paths.data_dir.clone(),
-        paths.config_dir.clone(),
-        store_root,
-    ];
+    let excluded_roots = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_root];
 
     if let Some(root) = path_override {
         let req = ScanRequest {
@@ -1106,7 +1118,9 @@ fn build_duplicate_candidates(rows: &[IndexedProjectRow]) -> Vec<DuplicateCandid
                 &row.git_remote_owner,
                 &row.git_remote_repo,
             ) {
-                (Some(h), Some(o), Some(r)) => Some(strip_url_credentials(&format!("https://{h}/{o}/{r}"))),
+                (Some(h), Some(o), Some(r)) => {
+                    Some(strip_url_credentials(&format!("https://{h}/{o}/{r}")))
+                }
                 _ => None,
             };
             DuplicateCandidate {
@@ -1170,7 +1184,8 @@ fn cmd_status(
 
     let (reclaimable_npm, npm_shared_paths, store_backed_count) =
         estimate_reclaimable_npm_allocated(&pm_pairs);
-    let untracked = score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
+    let untracked =
+        score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
     let dup_candidates = build_duplicate_candidates(&rows);
     let dup_report = detect_duplicates(&dup_candidates, DEFAULT_MIN_FUZZY_SIMILARITY);
     let (store_size_allocated_bytes, store_exists) = measure_store_allocated_bytes(&store_root);
@@ -1209,11 +1224,17 @@ fn cmd_status(
             println!("{}", serde_json::to_string_pretty(&env)?);
         } else {
             println!("AI-Cleaner Status (shared/redacted)");
-            println!("project_count                      : {}", shared_dto.project_count);
+            println!(
+                "project_count                      : {}",
+                shared_dto.project_count
+            );
             if shared_dto.project_labels.is_empty() {
                 println!("projects                           : (none indexed)");
             } else {
-                println!("projects                           : {}", shared_dto.project_labels.join(", "));
+                println!(
+                    "projects                           : {}",
+                    shared_dto.project_labels.join(", ")
+                );
             }
             println!(
                 "node_modules_bytes (apparent)      : {} ({})",
@@ -1258,8 +1279,14 @@ fn cmd_status(
                 "already store-backed               : {} projects",
                 shared_dto.already_store_backed_projects
             );
-            println!("untracked_count                    : {}", shared_dto.untracked_count);
-            println!("duplicate_count                    : {}", shared_dto.duplicate_count);
+            println!(
+                "untracked_count                    : {}",
+                shared_dto.untracked_count
+            );
+            println!(
+                "duplicate_count                    : {}",
+                shared_dto.duplicate_count
+            );
             println!(
                 "store_size_bytes (allocated)       : {} ({})",
                 shared_dto.store_size_allocated_bytes,
@@ -1299,7 +1326,10 @@ fn cmd_status(
             }
         );
     } else if dto.project_count == 0 {
-        println!("(empty state: index exists with 0 projects across {} scan(s))", dto.scan_count);
+        println!(
+            "(empty state: index exists with 0 projects across {} scan(s))",
+            dto.scan_count
+        );
         println!(
             "store_size_bytes (allocated)       : {} ({})",
             dto.store_size_allocated_bytes,
@@ -1355,8 +1385,14 @@ fn cmd_status(
             "already store-backed               : {} projects",
             dto.already_store_backed_projects
         );
-        println!("untracked_count                    : {}", dto.untracked_count);
-        println!("duplicate_count                    : {}", dto.duplicate_count);
+        println!(
+            "untracked_count                    : {}",
+            dto.untracked_count
+        );
+        println!(
+            "duplicate_count                    : {}",
+            dto.duplicate_count
+        );
         println!(
             "store_size_bytes (allocated)       : {} ({})",
             dto.store_size_allocated_bytes,
@@ -1383,11 +1419,9 @@ fn cmd_repos(
     let mut repos = Vec::new();
     for row in &rows {
         if row.is_git {
-            if let Some(entry) = inspect_git_repo(
-                &row.root_path,
-                row.is_worktree,
-                row.package_manager.clone(),
-            ) {
+            if let Some(entry) =
+                inspect_git_repo(&row.root_path, row.is_worktree, row.package_manager.clone())
+            {
                 repos.push(entry);
             }
         }
@@ -1445,11 +1479,7 @@ fn cmd_untracked(
     let (rows, index_initialized, _scans) =
         load_projects_readonly(paths, loaded, path_override.as_deref())?;
     let store_root = loaded.config.resolve_store_root(paths);
-    let excluded_roots = vec![
-        paths.data_dir.clone(),
-        paths.config_dir.clone(),
-        store_root,
-    ];
+    let excluded_roots = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_root];
 
     let mut tracked_git_roots = Vec::new();
     let mut untracked_candidates = Vec::new();
@@ -1461,7 +1491,8 @@ fn cmd_untracked(
         }
     }
 
-    let projects = score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
+    let projects =
+        score_untracked_batch(&untracked_candidates, &excluded_roots, &tracked_git_roots);
     let dto = UntrackedReportDto {
         count: projects.len(),
         projects,
@@ -1531,10 +1562,7 @@ fn cmd_duplicates(
     } else if !index_initialized {
         println!("(empty state: no index found yet — run `ai-cleaner scan --path <dir>` or pass `--path <dir>`)");
     } else {
-        println!(
-            "already shared: {} paths",
-            report.already_shared_paths
-        );
+        println!("already shared: {} paths", report.already_shared_paths);
         println!(
             "reclaimable (allocated): {} ({})",
             report.total_reclaimable_allocated_bytes,
@@ -1564,7 +1592,10 @@ fn cmd_duplicates(
         if report.fuzzy_duplicates.is_empty() {
             println!("\nFuzzy non-Git duplicates: (empty state: none found)");
         } else {
-            println!("\nFuzzy non-Git duplicates ({}):", report.fuzzy_duplicates.len());
+            println!(
+                "\nFuzzy non-Git duplicates ({}):",
+                report.fuzzy_duplicates.len()
+            );
             for m in &report.fuzzy_duplicates {
                 println!(
                     "  similarity={}%  matching={}/{}  reclaimable={} ({})  already_shared={}",
@@ -1583,7 +1614,10 @@ fn cmd_duplicates(
         if report.already_store_backed.is_empty() {
             println!("\nStore-backed projects: (empty state: none found)");
         } else {
-            println!("\nAlready store-backed ({}):", report.already_store_backed.len());
+            println!(
+                "\nAlready store-backed ({}):",
+                report.already_store_backed.len()
+            );
             for sb in &report.already_store_backed {
                 println!(
                     "  - {} [{}] ({})",
@@ -1782,7 +1816,9 @@ fn cmd_store(
                 let db = IndexDb::open(&paths.db_file)?;
                 let _ = db
                     .connection()
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get::<_, i64>(0));
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                        r.get::<_, i64>(0)
+                    });
             }
             if json {
                 let env = JsonEnvelope::new("store.vacuum", reports, warnings);
@@ -1887,11 +1923,7 @@ fn cmd_dedupe(
     } else {
         for r in &reports {
             if let Some(sb_reason) = &r.already_store_backed_reason {
-                println!(
-                    "{} : skipped ({})",
-                    r.project_root.display(),
-                    sb_reason
-                );
+                println!("{} : skipped ({})", r.project_root.display(), sb_reason);
                 continue;
             }
             let mode = if r.dry_run { "DRY-RUN" } else { "APPLIED" };
@@ -1954,8 +1986,7 @@ fn cmd_verify(
     let db = IndexDb::open(&paths.db_file)?;
     let store_base = loaded.config.resolve_store_root(paths);
     let report = verify_and_repair_links(&db, &store_base, project.as_deref(), repair)?;
-    let has_unresolved =
-        (report.drifted_count + report.missing_count) > report.repaired_count;
+    let has_unresolved = (report.drifted_count + report.missing_count) > report.repaired_count;
 
     if json {
         let env = JsonEnvelope::new("verify", report, collect_config_warnings(loaded));
@@ -2078,7 +2109,9 @@ fn cmd_prune(
     }
 
     if apply && !yes {
-        anyhow::bail!("prune --apply moves directories to quarantine; re-run with `--yes` to confirm");
+        anyhow::bail!(
+            "prune --apply moves directories to quarantine; re-run with `--yes` to confirm"
+        );
     }
 
     let mut reports = Vec::new();
@@ -2163,10 +2196,7 @@ fn cmd_wake(
             println!("  {msg}");
         }
         if let Some(cmd) = &rep.network_restore_command {
-            println!(
-                "  restore command `{cmd}` ok={:?}",
-                rep.network_restore_ok
-            );
+            println!("  restore command `{cmd}` ok={:?}", rep.network_restore_ok);
         }
     }
     Ok(EXIT_SUCCESS)
@@ -2272,7 +2302,11 @@ fn cmd_env_setup(
     let kvs = managed_cache_env_vars(&store_base);
     let mut plans = Vec::new();
     if let Some(profile) = resolve_user_shell_profile() {
-        plans.push(plan_shell_profile_edit(&profile, &kvs, cfg!(target_os = "windows"))?);
+        plans.push(plan_shell_profile_edit(
+            &profile,
+            &kvs,
+            cfg!(target_os = "windows"),
+        )?);
     }
     if let Some(agent_path) = agent_config {
         plans.push(plan_agent_json_edit(&agent_path, &kvs)?);
@@ -2307,7 +2341,9 @@ fn cmd_env_setup(
             println!("{}", p.diff_preview);
         }
         if rep.applied {
-            println!("Applied environment setup (revert anytime with `ai-cleaner env-setup --revert`).");
+            println!(
+                "Applied environment setup (revert anytime with `ai-cleaner env-setup --revert`)."
+            );
         }
     }
     Ok(EXIT_SUCCESS)
@@ -2330,15 +2366,28 @@ fn cmd_git(
                 let env = JsonEnvelope::new("git.inspect_identity", info, warnings);
                 println!("{}", serde_json::to_string_pretty(&env)?);
             } else {
-                println!("user.name          : {}", info.effective_user_name.as_deref().unwrap_or("(unset)"));
-                println!("user.email         : {}", info.effective_user_email.as_deref().unwrap_or("(unset)"));
-                println!("credential user    : {}", info.credential_username.as_deref().unwrap_or("(none)"));
+                println!(
+                    "user.name          : {}",
+                    info.effective_user_name.as_deref().unwrap_or("(unset)")
+                );
+                println!(
+                    "user.email         : {}",
+                    info.effective_user_email.as_deref().unwrap_or("(unset)")
+                );
+                println!(
+                    "credential user    : {}",
+                    info.credential_username.as_deref().unwrap_or("(none)")
+                );
                 println!("global conflict    : {}", info.conflicting_global_user);
                 if info.ssh_public_fingerprints.is_empty() {
                     println!("ssh pub keys       : (none found)");
                 } else {
                     for fp in &info.ssh_public_fingerprints {
-                        println!("ssh pub key        : {} ({})", fp.pub_key_path.display(), fp.fingerprint_line);
+                        println!(
+                            "ssh pub key        : {} ({})",
+                            fp.pub_key_path.display(),
+                            fp.fingerprint_line
+                        );
                     }
                 }
             }
@@ -2356,7 +2405,10 @@ fn cmd_git(
                 .context("could not resolve ~/.gitconfig path")?;
             let plan = plan_include_if(&gc_path, &gitdir, &name, &email)?;
             if apply && !plan.already_configured && !yes {
-                anyhow::bail!("git setup-identity --apply modifies {}; review diff first and pass --yes", gc_path.display());
+                anyhow::bail!(
+                    "git setup-identity --apply modifies {}; review diff first and pass --yes",
+                    gc_path.display()
+                );
             }
             if apply {
                 let res = apply_include_if(&plan)?;
@@ -2364,7 +2416,11 @@ fn cmd_git(
                     let env = JsonEnvelope::new("git.setup_identity", res, warnings);
                     println!("{}", serde_json::to_string_pretty(&env)?);
                 } else {
-                    println!("Updated {} (applied={})", res.gitconfig_path.display(), res.applied);
+                    println!(
+                        "Updated {} (applied={})",
+                        res.gitconfig_path.display(),
+                        res.applied
+                    );
                     if let Some(bak) = &res.backup_path {
                         println!("Backup : {}", bak.display());
                     }
@@ -2377,7 +2433,10 @@ fn cmd_git(
                 println!("Preview for {}:", plan.gitconfig_path.display());
                 println!("{}", plan.diff_preview);
                 if !plan.conflicting_user_entries.is_empty() {
-                    println!("warning: existing global [user] entries: {}", plan.conflicting_user_entries.join(", "));
+                    println!(
+                        "warning: existing global [user] entries: {}",
+                        plan.conflicting_user_entries.join(", ")
+                    );
                 }
             }
         }
@@ -2478,7 +2537,11 @@ fn cmd_secrets(
                 None => std::env::current_dir()?,
             };
             let rep = scan_repo_secrets(&dir, &[])?;
-            let exit = if rep.blocks_push() { EXIT_PRECONDITION } else { EXIT_SUCCESS };
+            let exit = if rep.blocks_push() {
+                EXIT_PRECONDITION
+            } else {
+                EXIT_SUCCESS
+            };
             if json {
                 let env = JsonEnvelope::new("secrets.scan", rep, warnings);
                 println!("{}", serde_json::to_string_pretty(&env)?);
@@ -2515,7 +2578,11 @@ fn cmd_secrets(
             if !json && rep.scanned_commits > 0 {
                 eprintln!();
             }
-            let exit = if rep.blocks_push() { EXIT_PRECONDITION } else { EXIT_SUCCESS };
+            let exit = if rep.blocks_push() {
+                EXIT_PRECONDITION
+            } else {
+                EXIT_SUCCESS
+            };
             if json {
                 let env = JsonEnvelope::new("secrets.history", rep, warnings);
                 println!("{}", serde_json::to_string_pretty(&env)?);
@@ -2531,7 +2598,12 @@ fn cmd_secrets(
                         let sha = f.commit_sha.as_deref().unwrap_or("?");
                         println!(
                             "  [{:?}] {} {}:{} (commit {})  fp={}",
-                            f.severity, f.rule_id, f.path, f.line, &sha[..sha.len().min(10)], f.fingerprint
+                            f.severity,
+                            f.rule_id,
+                            f.path,
+                            f.line,
+                            &sha[..sha.len().min(10)],
+                            f.fingerprint
                         );
                     }
                 }
@@ -2558,7 +2630,11 @@ fn cmd_track_push(
     let preview = prepare_track_push_preview(dir, account, repo, visibility, branch)?;
     let has_blockers = !preview.blockers.is_empty();
     if json {
-        let env = JsonEnvelope::new("track_push.preview", preview, collect_config_warnings(loaded));
+        let env = JsonEnvelope::new(
+            "track_push.preview",
+            preview,
+            collect_config_warnings(loaded),
+        );
         println!("{}", serde_json::to_string_pretty(&env)?);
     } else {
         println!("Track & Push Preview");
@@ -2644,8 +2720,8 @@ fn cmd_ports(
     }
 
     println!(
-        "{:<7} {:<8} {:<16} {:<24} {:<10} {:<12} {}",
-        "PORT", "PID", "PROCESS", "PROJECT", "AGE", "RAM (~RSS)", "EXPOSURE / NOTES"
+        "{:<7} {:<8} {:<16} {:<24} {:<10} {:<12} EXPOSURE / NOTES",
+        "PORT", "PID", "PROCESS", "PROJECT", "AGE", "RAM (~RSS)"
     );
     for entry in rows {
         let proj = entry
@@ -2695,7 +2771,11 @@ fn cmd_kill(
 
     if !yes {
         if json {
-            let env = JsonEnvelope::new("kill.confirm_required", snapshot, collect_config_warnings(loaded));
+            let env = JsonEnvelope::new(
+                "kill.confirm_required",
+                snapshot,
+                collect_config_warnings(loaded),
+            );
             println!("{}", serde_json::to_string_pretty(&env)?);
             return Ok(EXIT_PRECONDITION);
         }
@@ -2759,9 +2839,15 @@ fn cmd_hash(
         println!("prefiltered_cand.   : {}", summary.candidates_prefiltered);
         println!("files_hashed        : {}", summary.files_hashed);
         println!("bytes_hashed        : {}", summary.bytes_hashed);
-        println!("cache_hits / misses : {} / {}", summary.cache_hits, summary.cache_misses);
+        println!(
+            "cache_hits / misses : {} / {}",
+            summary.cache_hits, summary.cache_misses
+        );
         println!("skipped_unique      : {}", summary.skipped_unique);
-        println!("skipped_too_large   : {} (not hashed)", summary.skipped_too_large);
+        println!(
+            "skipped_too_large   : {} (not hashed)",
+            summary.skipped_too_large
+        );
         println!("duplicate_groups    : {}", summary.duplicate_groups);
         println!("cancelled           : {}", summary.cancelled);
     }
@@ -2772,7 +2858,9 @@ fn query_daemon_status(paths: &AppPaths) -> Option<ai_cleaner_gui_bridge::Daemon
     let addr = fs::read_to_string(&paths.ipc_addr_file).ok()?;
     let mut stream = TcpStream::connect(addr.trim()).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .ok()?;
 
     let mut payload = serde_json::to_vec(&IpcRequest::Status).ok()?;
     payload.push(b'\n');
@@ -2883,8 +2971,11 @@ fn draw_tui(frame: &mut Frame<'_>, snap: &TuiSnapshot) {
             Style::default().fg(Color::Yellow),
         )));
     }
-    let info = Paragraph::new(info_lines)
-        .block(Block::default().borders(Borders::ALL).title(" Runtime State "));
+    let info = Paragraph::new(info_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Runtime State "),
+    );
     frame.render_widget(info, chunks[1]);
 
     let rows: Vec<Row<'_>> = snap

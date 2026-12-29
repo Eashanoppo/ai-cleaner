@@ -60,7 +60,10 @@ pub fn discover_real_caches() -> Vec<(String, PathBuf, Option<String>)> {
                 if cfg!(target_os = "windows") {
                     b.data_local_dir().join("ms-playwright")
                 } else if cfg!(target_os = "macos") {
-                    b.home_dir().join("Library").join("Caches").join("ms-playwright")
+                    b.home_dir()
+                        .join("Library")
+                        .join("Caches")
+                        .join("ms-playwright")
                 } else {
                     b.cache_dir().join("ms-playwright")
                 }
@@ -92,9 +95,7 @@ pub fn discover_real_caches() -> Vec<(String, PathBuf, Option<String>)> {
     // 3. npm `_cacache`
     let npm_cache = query_npm_cache_dir()
         .map(|p| p.join("_cacache"))
-        .or_else(|| {
-            std::env::var_os("npm_config_cache").map(|p| PathBuf::from(p).join("_cacache"))
-        })
+        .or_else(|| std::env::var_os("npm_config_cache").map(|p| PathBuf::from(p).join("_cacache")))
         .or_else(|| {
             base.as_ref().map(|b| {
                 if cfg!(target_os = "windows") {
@@ -167,11 +168,7 @@ pub fn discover_real_caches() -> Vec<(String, PathBuf, Option<String>)> {
         .map(PathBuf::from)
         .or_else(|| base.as_ref().map(|b| b.home_dir().join(".cargo")));
     if let Some(p) = cargo_home {
-        found.push((
-            "cargo".to_string(),
-            p.join("registry").join("cache"),
-            None,
-        ));
+        found.push(("cargo".to_string(), p.join("registry").join("cache"), None));
     }
 
     // 8. Gradle cache
@@ -301,7 +298,10 @@ fn query_npm_cache_dir() -> Option<PathBuf> {
     } else {
         "npm"
     };
-    let out = Command::new(cmd).args(["config", "get", "cache"]).output().ok()?;
+    let out = Command::new(cmd)
+        .args(["config", "get", "cache"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }

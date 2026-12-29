@@ -92,10 +92,10 @@ mod imp {
         FILETIME, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID,
-        MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID,
-        MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::Security::{
@@ -325,7 +325,11 @@ mod imp {
         }
 
         let mut file_wides: Vec<Vec<u16>> = Vec::new();
-        for entry in WalkDir::new(&ext_dir).follow_links(false).into_iter().flatten() {
+        for entry in WalkDir::new(&ext_dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
             if entry.file_type().is_file() {
                 let clean = strip_extended_prefix(entry.path());
                 file_wides.push(to_wide_null(clean.as_os_str()));
@@ -453,7 +457,8 @@ mod imp {
         let mut hkey: HKEY = std::ptr::null_mut();
 
         // SAFETY: `subkey` is null-terminated UTF-16; `hkey` receives the opened key handle.
-        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc != 0 {
             return None;
         }
@@ -499,22 +504,24 @@ mod imp {
                     s.into_owned()
                 } else {
                     return JournalQueryOutcome::Unavailable {
-                        reason: format!("USN journal requires a local drive letter root, got '{s}'"),
+                        reason: format!(
+                            "USN journal requires a local drive letter root, got '{s}'"
+                        ),
                     };
                 }
             }
             _ => {
                 return JournalQueryOutcome::Unavailable {
-                    reason: format!(
-                        "could not resolve drive letter for {}",
-                        stripped.display()
-                    ),
+                    reason: format!("could not resolve drive letter for {}", stripped.display()),
                 }
             }
         };
 
         let volume_device = format!(r"\\.\{drive_prefix}");
-        let wide_vol: Vec<u16> = volume_device.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_vol: Vec<u16> = volume_device
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
         // SAFETY: `wide_vol` is null-terminated `\\.\X:`; opened read-only for FSCTL journal queries.
         let vol_handle = unsafe {
@@ -616,7 +623,9 @@ mod imp {
 
         if queried == 0 {
             return JournalQueryOutcome::Unavailable {
-                reason: format!("unable to query USN journal on {volume_device}; falling back to full walk"),
+                reason: format!(
+                    "unable to query USN journal on {volume_device}; falling back to full walk"
+                ),
             };
         }
 
@@ -772,7 +781,10 @@ mod imp {
             _ => return None,
         };
         let volume_device = format!(r"\\.\{drive_prefix}");
-        let wide_vol: Vec<u16> = volume_device.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_vol: Vec<u16> = volume_device
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         // SAFETY: `wide_vol` is null-terminated `\\.\X:`.
         let vol_handle = unsafe {
             CreateFileW(
@@ -823,7 +835,11 @@ mod imp {
         rec: &USN_RECORD_V2,
         raw_rec: &[u8],
     ) -> Option<PathBuf> {
-        let name = extract_utf16_name(raw_rec, rec.FileNameOffset as usize, rec.FileNameLength as usize)?;
+        let name = extract_utf16_name(
+            raw_rec,
+            rec.FileNameOffset as usize,
+            rec.FileNameLength as usize,
+        )?;
         let desc = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: FileIdType,
@@ -839,7 +855,11 @@ mod imp {
         rec: &USN_RECORD_V3,
         raw_rec: &[u8],
     ) -> Option<PathBuf> {
-        let name = extract_utf16_name(raw_rec, rec.FileNameOffset as usize, rec.FileNameLength as usize)?;
+        let name = extract_utf16_name(
+            raw_rec,
+            rec.FileNameOffset as usize,
+            rec.FileNameLength as usize,
+        )?;
         let desc = FILE_ID_DESCRIPTOR {
             dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
             Type: ExtendedFileIdType,
@@ -888,7 +908,12 @@ mod imp {
         let mut buf = vec![0u16; 1024];
         // SAFETY: `parent_h` is valid; `buf` is writable for `buf.len()` UTF-16 elements.
         let len = unsafe {
-            GetFinalPathNameByHandleW(parent_h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS_FLAG)
+            GetFinalPathNameByHandleW(
+                parent_h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_DOS_FLAG,
+            )
         };
         if len == 0 || (len as usize) >= buf.len() {
             return None;
@@ -947,7 +972,9 @@ mod imp {
                     }
                     // SAFETY: Bounds verified immediately above.
                     let row = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCPROW_OWNER_PID>())
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<MIB_TCPROW_OWNER_PID>(),
+                        )
                     };
                     let ip = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
                     let port = u16::from_be(row.dwLocalPort as u16);
@@ -973,7 +1000,8 @@ mod imp {
                 0,
             )
         };
-        if (rc6 == ERROR_INSUFFICIENT_BUFFER || rc6 == NO_ERROR) && size6 >= size_of::<u32>() as u32 {
+        if (rc6 == ERROR_INSUFFICIENT_BUFFER || rc6 == NO_ERROR) && size6 >= size_of::<u32>() as u32
+        {
             let mut buf = vec![0u8; size6 as usize];
             // SAFETY: `buf` is sized for `size6` bytes.
             let rc2 = unsafe {
@@ -998,7 +1026,9 @@ mod imp {
                     }
                     // SAFETY: Bounds verified immediately above.
                     let row = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_TCP6ROW_OWNER_PID>())
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<MIB_TCP6ROW_OWNER_PID>(),
+                        )
                     };
                     let ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
                     let port = u16::from_be(row.dwLocalPort as u16);
@@ -1024,7 +1054,9 @@ mod imp {
                 0,
             )
         };
-        if (urc == ERROR_INSUFFICIENT_BUFFER || urc == NO_ERROR) && usize4 >= size_of::<u32>() as u32 {
+        if (urc == ERROR_INSUFFICIENT_BUFFER || urc == NO_ERROR)
+            && usize4 >= size_of::<u32>() as u32
+        {
             let mut buf = vec![0u8; usize4 as usize];
             // SAFETY: `buf` is sized for `usize4` bytes.
             let urc2 = unsafe {
@@ -1049,7 +1081,9 @@ mod imp {
                     }
                     // SAFETY: Bounds verified immediately above.
                     let row = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_UDPROW_OWNER_PID>())
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<MIB_UDPROW_OWNER_PID>(),
+                        )
                     };
                     let ip = IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()));
                     let port = u16::from_be(row.dwLocalPort as u16);
@@ -1075,7 +1109,9 @@ mod imp {
                 0,
             )
         };
-        if (urc6 == ERROR_INSUFFICIENT_BUFFER || urc6 == NO_ERROR) && usize6 >= size_of::<u32>() as u32 {
+        if (urc6 == ERROR_INSUFFICIENT_BUFFER || urc6 == NO_ERROR)
+            && usize6 >= size_of::<u32>() as u32
+        {
             let mut buf = vec![0u8; usize6 as usize];
             // SAFETY: `buf` is sized for `usize6` bytes.
             let urc2 = unsafe {
@@ -1100,7 +1136,9 @@ mod imp {
                     }
                     // SAFETY: Bounds verified immediately above.
                     let row = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<MIB_UDP6ROW_OWNER_PID>())
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<MIB_UDP6ROW_OWNER_PID>(),
+                        )
                     };
                     let ip = IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr));
                     let port = u16::from_be(row.dwLocalPort as u16);
@@ -1169,12 +1207,7 @@ mod imp {
         let mut len: u32 = buf.len() as u32;
         // SAFETY: `handle` is valid; `buf` has `len` writable UTF-16 elements.
         let ok_img = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                buf.as_mut_ptr(),
-                &mut len,
-            )
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
         };
         let image = if ok_img != 0 && len > 0 {
             Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
@@ -1476,7 +1509,9 @@ mod imp {
                     for fd in fds.flatten() {
                         if let Ok(target) = std::fs::read_link(fd.path()) {
                             let s = target.to_string_lossy();
-                            if let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                            if let Some(inner) =
+                                s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']'))
+                            {
                                 if let Ok(ino) = inner.parse::<u64>() {
                                     inode_to_pid.insert(ino, pid);
                                 }
@@ -1489,7 +1524,9 @@ mod imp {
 
         let mut out = Vec::new();
         for (content, is_v6) in [(tcp4, false), (tcp6, true)] {
-            let Some(text) = content else { continue; };
+            let Some(text) = content else {
+                continue;
+            };
             for line in text.lines().skip(1) {
                 let cols: Vec<&str> = line.split_whitespace().collect();
                 if cols.len() < 10 || cols[3] != "0A" {
@@ -1776,8 +1813,7 @@ pub fn snapshot_baseline_cursor(root_path: &Path) -> Option<IncrementalCursor> {
 
 /// Human-readable OS name & version reported live by `sysinfo`.
 pub fn os_long_version() -> String {
-    sysinfo::System::long_os_version()
-        .unwrap_or_else(|_| std::env::consts::OS.to_string())
+    sysinfo::System::long_os_version().unwrap_or_else(|_| std::env::consts::OS.to_string())
 }
 
 static RENAME_DURABLE_CALLS: AtomicU64 = AtomicU64::new(0);

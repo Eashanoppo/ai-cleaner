@@ -64,9 +64,9 @@ const EXCLUDED_DIR_NAMES: &[&str] = &[
 
 /// File extensions recognized as real authored source code.
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "h", "cpp",
-    "hpp", "cs", "rb", "php", "swift", "scala", "sql", "sh", "ps1", "svelte", "vue", "astro",
-    "html", "css", "scss",
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "c", "h", "cpp", "hpp",
+    "cs", "rb", "php", "swift", "scala", "sql", "sh", "ps1", "svelte", "vue", "astro", "html",
+    "css", "scss",
 ];
 
 /// Real dependency lockfiles.
@@ -174,11 +174,7 @@ pub fn score_untracked_project(
             if is_real_env_file(&name) {
                 env_files.push(name.clone());
             }
-            if lockfile.is_none()
-                && LOCKFILES
-                    .iter()
-                    .any(|lf| name.eq_ignore_ascii_case(lf))
-            {
+            if lockfile.is_none() && LOCKFILES.iter().any(|lf| name.eq_ignore_ascii_case(lf)) {
                 lockfile = Some(name);
             }
         }
@@ -272,9 +268,8 @@ pub fn score_untracked_project(
         return None;
     }
 
-    let total_score = ((source_score + recency_score + env_score + lockfile_score) * 1000.0)
-        .round()
-        / 1000.0;
+    let total_score =
+        ((source_score + recency_score + env_score + lockfile_score) * 1000.0).round() / 1000.0;
 
     Some(UntrackedProjectEntry {
         root_path: strip_extended_prefix(root_path),

@@ -254,7 +254,9 @@ pub fn apply_include_if(plan: &IncludeIfPlan) -> Result<IncludeIfApplyResult> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(".gitconfig");
-        let bak = plan.gitconfig_path.with_file_name(format!("{file_name}.bak.{ts}"));
+        let bak = plan
+            .gitconfig_path
+            .with_file_name(format!("{file_name}.bak.{ts}"));
         fs::copy(&plan.gitconfig_path, &bak).map_err(|e| CleanerError::io(&bak, e))?;
         backup_path = Some(bak);
     }
@@ -306,7 +308,9 @@ fn upsert_include_if_section(original: &str, header: &str, new_section: &str) ->
     }
 
     if !found_existing {
-        if !original.trim().is_empty() && !out_sections.last().map(|s| s.is_empty()).unwrap_or(false) {
+        if !original.trim().is_empty()
+            && !out_sections.last().map(|s| s.is_empty()).unwrap_or(false)
+        {
             out_sections.push(String::new());
         }
         out_sections.push(new_section.to_string());

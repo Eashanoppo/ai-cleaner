@@ -451,8 +451,12 @@ where
         // Step 1: ensure primary blob exists in store (ordinary writable file, sync'd, BLAKE3 verified).
         let primary_path = store.blob_path(&op.blob_id)?;
         if !primary_path.exists() {
-            let (_hex, stored_size) =
-                blobs::ingest_copy_verified(&op.target_path, store.blobs_dir(), &primary_path, Some(&op.blob_id))?;
+            let (_hex, stored_size) = blobs::ingest_copy_verified(
+                &op.target_path,
+                store.blobs_dir(),
+                &primary_path,
+                Some(&op.blob_id),
+            )?;
             let alloc = sys::query_allocated_bytes(&primary_path).unwrap_or(stored_size);
             meta_db.upsert_blob(&op.blob_id, stored_size, alloc)?;
             blobs_stored += 1;
@@ -483,7 +487,9 @@ where
         let tmp_link = parent_dir.join(format!(".ai-cleaner-link-{}", Uuid::new_v4()));
 
         let link_res = match strategy {
-            EffectiveLinkStrategy::Hardlink => fs::hard_link(to_extended_path(&shard.path), &tmp_link),
+            EffectiveLinkStrategy::Hardlink => {
+                fs::hard_link(to_extended_path(&shard.path), &tmp_link)
+            }
             EffectiveLinkStrategy::Reflink | EffectiveLinkStrategy::Clonefile => {
                 match sys::try_reflink_file(&shard.path, &tmp_link) {
                     Ok(true) => Ok(()),
@@ -491,7 +497,9 @@ where
                     Err(e) => Err(e),
                 }
             }
-            EffectiveLinkStrategy::Copy => fs::copy(to_extended_path(&shard.path), &tmp_link).map(|_| ()),
+            EffectiveLinkStrategy::Copy => {
+                fs::copy(to_extended_path(&shard.path), &tmp_link).map(|_| ())
+            }
         };
 
         if let Err(err) = link_res {
@@ -858,13 +866,20 @@ fn fetch_origin_file_from_npm(
     expected_blake3: &str,
 ) -> std::result::Result<EphemeralRepairFile, String> {
     if origin.ecosystem != "npm" {
-        return Err(format!("unsupported repair ecosystem '{}'", origin.ecosystem));
+        return Err(format!(
+            "unsupported repair ecosystem '{}'",
+            origin.ecosystem
+        ));
     }
 
     let tmp_dir = std::env::temp_dir().join(format!("ai-cleaner-repair-{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("tempdir error: {e}"))?;
     let spec = format!("{}@{}", origin.package_name, origin.version);
-    let npm_cmd = if cfg!(target_os = "windows") { "npm.cmd" } else { "npm" };
+    let npm_cmd = if cfg!(target_os = "windows") {
+        "npm.cmd"
+    } else {
+        "npm"
+    };
 
     // Use `npm pack <pkg>@<ver> --pack-destination <tmp>` (checks local npm cache first,
     // fetches from registry when needed).
@@ -1090,9 +1105,7 @@ pub fn resolve_dedupe_targets(db: &IndexDb, project_arg: Option<&str>) -> Result
             let mut stmt = db
                 .connection()
                 .prepare("SELECT root_path FROM projects WHERE id = ?1;")?;
-            let found: Option<String> = stmt
-                .query_row([pid], |r| r.get(0))
-                .ok();
+            let found: Option<String> = stmt.query_row([pid], |r| r.get(0)).ok();
             if let Some(p) = found {
                 return Ok(vec![PathBuf::from(p)]);
             }

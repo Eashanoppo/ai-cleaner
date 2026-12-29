@@ -167,7 +167,10 @@ fn prune_writes_manifest_first_quarantines_and_wake_restores_identical_hashes() 
     assert!(proj.join("src/index.js").is_file());
     assert!(!proj.join("node_modules").exists());
     assert!(!proj.join("__pycache__").exists());
-    assert!(rep.quarantined_dirs.iter().all(|q| q.quarantine_path.exists()));
+    assert!(rep
+        .quarantined_dirs
+        .iter()
+        .all(|q| q.quarantine_path.exists()));
 
     // Verify manifest contains real blake3 entries.
     let manifest: PruneManifest =
@@ -242,7 +245,10 @@ fn cache_sweeper_discovers_categories_warns_huggingface_and_respects_dry_run() {
         "cargo",
         "gradle",
     ] {
-        assert!(names.contains(&expected), "missing cache category {expected}");
+        assert!(
+            names.contains(&expected),
+            "missing cache category {expected}"
+        );
     }
 
     let dir = TempDir::new().unwrap();
@@ -281,9 +287,18 @@ fn env_setup_is_idempotent_and_revert_restores_exact_original_bytes() {
     fs::write(&agent_cfg, original_agent).unwrap();
 
     let kvs = vec![
-        ("npm_config_cache".to_string(), dir.path().join("npm").display().to_string()),
-        ("PIP_CACHE_DIR".to_string(), dir.path().join("pip").display().to_string()),
-        ("UV_CACHE_DIR".to_string(), dir.path().join("uv").display().to_string()),
+        (
+            "npm_config_cache".to_string(),
+            dir.path().join("npm").display().to_string(),
+        ),
+        (
+            "PIP_CACHE_DIR".to_string(),
+            dir.path().join("pip").display().to_string(),
+        ),
+        (
+            "UV_CACHE_DIR".to_string(),
+            dir.path().join("uv").display().to_string(),
+        ),
     ];
 
     let db = IndexDb::open(&dir.path().join("index.db")).unwrap();

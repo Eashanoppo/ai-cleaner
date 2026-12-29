@@ -66,7 +66,9 @@ pub fn validate_branch_name(name: &str) -> Result<String> {
 pub fn validate_repo_name(name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(CleanerError::Config("repository name must not be empty".into()));
+        return Err(CleanerError::Config(
+            "repository name must not be empty".into(),
+        ));
     }
     if trimmed.starts_with('-') || trimmed == "." || trimmed == ".." {
         return Err(CleanerError::Config(format!(
@@ -108,9 +110,9 @@ pub fn validate_remote_name(name: &str) -> Result<String> {
 pub fn validate_remote_url(url: &str) -> Result<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(CleanerError::Config(format!(
-            "rejected remote URL: must be non-empty and not start with '-'"
-        )));
+        return Err(CleanerError::Config(
+            "rejected remote URL: must be non-empty and not start with '-'".to_string(),
+        ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(CleanerError::Config(

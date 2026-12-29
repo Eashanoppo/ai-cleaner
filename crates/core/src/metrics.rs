@@ -191,7 +191,9 @@ pub fn measure_file_space(path: &Path) -> Option<(u64, u64, Option<InodeKey>)> {
     }
     let apparent = meta.len();
     let allocated = sys::query_allocated_bytes(&ext).unwrap_or(apparent);
-    let inode = file_id::get_file_id(&ext).ok().map(|fid| InodeKey::from_file_id(&fid));
+    let inode = file_id::get_file_id(&ext)
+        .ok()
+        .map(|fid| InodeKey::from_file_id(&fid));
     Some((apparent, allocated, inode))
 }
 
@@ -211,7 +213,11 @@ pub fn measure_tree_into(root: &Path, acc: &mut SpaceAccumulator) {
     if !ext_root.exists() {
         return;
     }
-    for entry in WalkDir::new(&ext_root).follow_links(false).into_iter().flatten() {
+    for entry in WalkDir::new(&ext_root)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
         let p = entry.path();
         if let Some((apparent, allocated, inode)) = measure_file_space(p) {
             acc.record(apparent, allocated, inode);

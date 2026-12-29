@@ -213,7 +213,9 @@ pub fn create_github_repo_with_retry<T: HttpTransport>(
             let clone_url = val
                 .get("clone_url")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| CleanerError::Config("GitHub API response missing clone_url".into()))?;
+                .ok_or_else(|| {
+                    CleanerError::Config("GitHub API response missing clone_url".into())
+                })?;
             return validate_remote_url(clone_url);
         }
 
@@ -263,7 +265,12 @@ pub fn record_track_push_operation(
 }
 
 /// Optionally write `.gitignore` or `LICENSE` if missing and user chose one.
-pub fn write_repo_scaffold(dir: &Path, gitignore_ecosystem: Option<&str>, license_kind: Option<&str>, holder: &str) -> Result<()> {
+pub fn write_repo_scaffold(
+    dir: &Path,
+    gitignore_ecosystem: Option<&str>,
+    license_kind: Option<&str>,
+    holder: &str,
+) -> Result<()> {
     if let Some(eco) = gitignore_ecosystem {
         let p = dir.join(".gitignore");
         if !p.exists() {

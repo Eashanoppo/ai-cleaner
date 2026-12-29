@@ -30,10 +30,7 @@ impl ShareRedactor {
     /// Labels `p01`, `p02`, ... are assigned after sorting normalized paths
     /// lexicographically.
     pub fn from_project_paths(paths: &[PathBuf]) -> Self {
-        let mut norm_paths: Vec<String> = paths
-            .iter()
-            .map(|p| normalize_key(p))
-            .collect();
+        let mut norm_paths: Vec<String> = paths.iter().map(|p| normalize_key(p)).collect();
         norm_paths.sort();
         norm_paths.dedup();
 

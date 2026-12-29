@@ -271,9 +271,8 @@ pub fn start_device_flow<T: HttpTransport>(
             resp.status
         )));
     }
-    let parsed: DeviceCodeResponse = serde_json::from_str(&resp.body).map_err(|e| {
-        CleanerError::Serialization(format!("invalid device flow response: {e}"))
-    })?;
+    let parsed: DeviceCodeResponse = serde_json::from_str(&resp.body)
+        .map_err(|e| CleanerError::Serialization(format!("invalid device flow response: {e}")))?;
     Ok(parsed)
 }
 
@@ -352,7 +351,11 @@ pub fn poll_device_flow<T: HttpTransport>(
 
 /// Accept a fine-grained PAT fallback (for SAML/SSO organizations that block
 /// third-party OAuth apps) and validate its basic format without logging it.
-pub fn session_from_fine_grained_pat(pat: &str, account: &str, scopes: Vec<String>) -> Result<SessionToken> {
+pub fn session_from_fine_grained_pat(
+    pat: &str,
+    account: &str,
+    scopes: Vec<String>,
+) -> Result<SessionToken> {
     let trimmed = pat.trim();
     if trimmed.is_empty() {
         return Err(CleanerError::Config("PAT must not be empty".into()));

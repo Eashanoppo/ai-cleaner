@@ -53,7 +53,12 @@ fn nested_monorepo_collapses_subpackages_under_git_root() {
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
 
     assert_eq!(report.projects.len(), 1, "monorepo must collapse to 1 root");
     let p = &report.projects[0];
@@ -70,7 +75,12 @@ fn nested_monorepo_collapses_subpackages_under_git_root() {
 #[test]
 fn git_worktree_dot_git_file_is_not_flagged_untracked() {
     let dir = TempDir::new().unwrap();
-    let main_git = dir.path().join("bare-or-main").join(".git").join("worktrees").join("wt1");
+    let main_git = dir
+        .path()
+        .join("bare-or-main")
+        .join(".git")
+        .join("worktrees")
+        .join("wt1");
     fs::create_dir_all(&main_git).unwrap();
     fs::write(main_git.join("commondir"), "../..\n").unwrap();
     let common_dir = dir.path().join("bare-or-main").join(".git");
@@ -83,16 +93,28 @@ fn git_worktree_dot_git_file_is_not_flagged_untracked() {
     let wt = dir.path().join("wt1");
     fs::create_dir_all(&wt).unwrap();
     fs::write(wt.join(".git"), format!("gitdir: {}\n", main_git.display())).unwrap();
-    fs::write(wt.join("Cargo.toml"), "[package]\nname = \"wt\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(
+        wt.join("Cargo.toml"),
+        "[package]\nname = \"wt\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
     fs::write(wt.join("Cargo.lock"), "# lock\n").unwrap();
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
 
     assert_eq!(report.projects.len(), 1);
     let p = &report.projects[0];
-    assert!(p.is_git, ".git file worktree must be recognized as git-tracked");
+    assert!(
+        p.is_git,
+        ".git file worktree must be recognized as git-tracked"
+    );
     assert!(p.is_worktree);
     assert_eq!(p.package_manager.as_deref(), Some("cargo"));
     assert_eq!(p.git_remote_host.as_deref(), Some("github.com"));
@@ -117,13 +139,21 @@ fn ghost_venv_detection_catches_missing_cfg_and_dead_home() {
     let nonexistent = dir.path().join("removed-python-3.12");
     fs::write(
         p2.join(".venv").join("pyvenv.cfg"),
-        format!("home = {}\ninclude-system-site-packages = false\n", nonexistent.display()),
+        format!(
+            "home = {}\ninclude-system-site-packages = false\n",
+            nonexistent.display()
+        ),
     )
     .unwrap();
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(report.projects.len(), 2);
 
     let r1 = report
@@ -167,7 +197,12 @@ fn three_byte_metrics_distinguish_hardlinked_duplicates() {
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(report.projects.len(), 1);
     let p = &report.projects[0];
 
@@ -214,7 +249,12 @@ fn symlink_escape_and_cycle_do_not_loop_or_follow() {
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(report.projects.len(), 1);
     let p = &report.projects[0];
 
@@ -288,8 +328,17 @@ fn permission_denied_path_is_skipped_and_reported_without_aborting() {
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
-    assert_eq!(report.projects.len(), 2, "good and locked roots both scanned");
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        report.projects.len(),
+        2,
+        "good and locked roots both scanned"
+    );
 
     if denied_applied {
         assert!(
@@ -327,7 +376,12 @@ fn windows_long_path_over_300_chars_and_validation() {
 
     let cfg = Config::default();
     let cancel = AtomicBool::new(false);
-    let report = run_scan(&default_req(dir.path().to_path_buf(), &cfg), &cancel, |_| {}).unwrap();
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(report.projects.len(), 1);
     assert!(
         report.projects[0].file_count >= 2,
@@ -380,8 +434,14 @@ fn cloud_sync_marker_and_self_exclusion_and_real_probe() {
     let store_sibling = dir.path().join("store_other");
     fs::create_dir_all(store.join("blobs")).unwrap();
     fs::create_dir_all(&store_sibling).unwrap();
-    assert!(is_self_excluded(&store.join("blobs"), std::slice::from_ref(&store)));
-    assert!(!is_self_excluded(&store_sibling, std::slice::from_ref(&store)));
+    assert!(is_self_excluded(
+        &store.join("blobs"),
+        std::slice::from_ref(&store)
+    ));
+    assert!(!is_self_excluded(
+        &store_sibling,
+        std::slice::from_ref(&store)
+    ));
 
     // 5. Real hard-link probe on the tempdir filesystem
     let probe_store = dir.path().join("probe-store");
@@ -428,7 +488,10 @@ fn cli_json_contract_and_exit_codes() {
     }
 
     // 1. Bad usage returns exit code 1 (not clap's default 2).
-    let bad = Command::new(&cli_bin).arg("--no-such-flag").output().unwrap();
+    let bad = Command::new(&cli_bin)
+        .arg("--no-such-flag")
+        .output()
+        .unwrap();
     assert_eq!(bad.status.code(), Some(1));
 
     // 2. `doctor --json` emits schema_version 1 envelope and exits 0.

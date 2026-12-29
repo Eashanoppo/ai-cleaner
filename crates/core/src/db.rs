@@ -210,11 +210,11 @@ impl IndexDb {
         let integrity_ok = self.integrity_check()?;
         let mut table_counts = BTreeMap::new();
         for &table in ALL_TABLES {
-            let count: i64 = self
-                .conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
-                    row.get(0)
-                })?;
+            let count: i64 =
+                self.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
+                        row.get(0)
+                    })?;
             table_counts.insert(table.to_string(), count.max(0) as u64);
         }
         Ok(DbStatus {
@@ -237,10 +237,11 @@ impl IndexDb {
             );",
         )?;
 
-        let current: i64 = tx
-            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version;", [], |r| {
-                r.get(0)
-            })?;
+        let current: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version;",
+            [],
+            |r| r.get(0),
+        )?;
         let now = unix_now_secs() as i64;
 
         if current < 1 {

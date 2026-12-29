@@ -69,8 +69,14 @@ fn sparse_file_reports_allocated_less_than_apparent() {
                 .args(["sparse", "setflag", &sparse_path.to_string_lossy()])
                 .status()
                 .unwrap();
-            assert!(status.success(), "fsutil sparse setflag must succeed on NTFS");
-            let f = fs::OpenOptions::new().write(true).open(&sparse_path).unwrap();
+            assert!(
+                status.success(),
+                "fsutil sparse setflag must succeed on NTFS"
+            );
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(&sparse_path)
+                .unwrap();
             f.set_len(logical_size).unwrap();
         }
         #[cfg(unix)]
@@ -150,9 +156,14 @@ fn same_inode_pairs_are_excluded_from_duplicates_and_npm_savings() {
     );
     assert_eq!(report.total_reclaimable_allocated_bytes, 0);
 
-    let (npm_reclaimable, npm_shared, store_backed) =
-        estimate_reclaimable_npm_allocated(&[(proj_a, Some("npm".into())), (proj_b, Some("npm".into()))]);
-    assert_eq!(npm_reclaimable, 0, "hard-linked node_modules must report 0 reclaimable");
+    let (npm_reclaimable, npm_shared, store_backed) = estimate_reclaimable_npm_allocated(&[
+        (proj_a, Some("npm".into())),
+        (proj_b, Some("npm".into())),
+    ]);
+    assert_eq!(
+        npm_reclaimable, 0,
+        "hard-linked node_modules must report 0 reclaimable"
+    );
     assert_eq!(npm_shared, 1);
     assert_eq!(store_backed, 0);
 }
@@ -212,7 +223,11 @@ fn exact_git_clones_grouped_by_gix_root_commit_and_credentials_stripped() {
     fs::create_dir_all(&repo_a).unwrap();
 
     let git = |cwd: &std::path::Path, args: &[&str]| {
-        let out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "git {:?} failed: {}",
@@ -297,7 +312,9 @@ fn store_backed_package_managers_are_detected() {
     fs::create_dir_all(&p_pnpm).unwrap();
     fs::write(p_pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
     assert_eq!(
-        detect_store_backed_project(&p_pnpm, None).unwrap().package_manager,
+        detect_store_backed_project(&p_pnpm, None)
+            .unwrap()
+            .package_manager,
         "pnpm"
     );
 
@@ -305,7 +322,9 @@ fn store_backed_package_managers_are_detected() {
     fs::create_dir_all(&p_bun).unwrap();
     fs::write(p_bun.join("bun.lock"), "{}").unwrap();
     assert_eq!(
-        detect_store_backed_project(&p_bun, None).unwrap().package_manager,
+        detect_store_backed_project(&p_bun, None)
+            .unwrap()
+            .package_manager,
         "bun"
     );
 
@@ -313,7 +332,9 @@ fn store_backed_package_managers_are_detected() {
     fs::create_dir_all(&p_berry).unwrap();
     fs::write(p_berry.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
     assert_eq!(
-        detect_store_backed_project(&p_berry, None).unwrap().package_manager,
+        detect_store_backed_project(&p_berry, None)
+            .unwrap()
+            .package_manager,
         "yarn-berry"
     );
 }
@@ -336,7 +357,10 @@ fn untracked_risk_score_requires_two_signals_and_respects_exclusions() {
     assert_eq!(scored.signals.signals_present, 4);
     assert!(scored.risk_score > 0.5 && scored.risk_score <= 1.0);
     assert_eq!(scored.signals.env_files, vec![".env".to_string()]);
-    assert_eq!(scored.signals.lockfile.as_deref(), Some("package-lock.json"));
+    assert_eq!(
+        scored.signals.lockfile.as_deref(),
+        Some("package-lock.json")
+    );
 
     // Inside store -> excluded.
     let inside_store = store.join("sub-proj");
@@ -357,9 +381,7 @@ fn untracked_risk_score_requires_two_signals_and_respects_exclusions() {
     fs::create_dir_all(&nested).unwrap();
     fs::write(nested.join("index.ts"), "1").unwrap();
     fs::write(nested.join("package-lock.json"), "{}").unwrap();
-    assert!(
-        score_untracked_project(&nested, std::slice::from_ref(&store), &[tracked]).is_none()
-    );
+    assert!(score_untracked_project(&nested, std::slice::from_ref(&store), &[tracked]).is_none());
 
     // Empty dir -> 0 signals -> excluded.
     let empty = dir.path().join("empty");
@@ -387,7 +409,10 @@ fn share_redaction_strips_paths_and_is_byte_identical_across_runs() {
     let redacted_1 = r1.redact_text(raw);
     let redacted_2 = r2.redact_text(raw);
 
-    assert_eq!(redacted_1, redacted_2, "share redaction must be byte-identical");
+    assert_eq!(
+        redacted_1, redacted_2,
+        "share redaction must be byte-identical"
+    );
     assert!(!redacted_1.contains("alpha-billing"));
     assert!(!redacted_1.contains("beta-dashboard"));
     assert!(!redacted_1.contains(r"C:\Users\SecretAlice"));
@@ -422,7 +447,9 @@ fn share_redaction_strips_paths_and_is_byte_identical_across_runs() {
         if let Ok(user) = std::env::var("USERNAME") {
             if user.len() >= 2 {
                 assert!(
-                    !text.to_ascii_lowercase().contains(&user.to_ascii_lowercase()),
+                    !text
+                        .to_ascii_lowercase()
+                        .contains(&user.to_ascii_lowercase()),
                     "share output leaked USERNAME: {text}"
                 );
             }
@@ -430,7 +457,9 @@ fn share_redaction_strips_paths_and_is_byte_identical_across_runs() {
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
             if !home.is_empty() {
                 assert!(
-                    !text.to_ascii_lowercase().contains(&home.to_ascii_lowercase()),
+                    !text
+                        .to_ascii_lowercase()
+                        .contains(&home.to_ascii_lowercase()),
                     "share output leaked home directory path: {text}"
                 );
             }

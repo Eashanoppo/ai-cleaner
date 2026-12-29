@@ -59,7 +59,10 @@ fn find_cli_binary(test_exe: &std::path::Path) -> Option<std::path::PathBuf> {
         "ai-cleaner"
     };
     for anc in test_exe.ancestors() {
-        if anc.file_name().is_some_and(|n| n == "debug" || n == "release") {
+        if anc
+            .file_name()
+            .is_some_and(|n| n == "debug" || n == "release")
+        {
             let candidate = anc.join(bin_name);
             if candidate.exists() {
                 return Some(candidate);
@@ -95,7 +98,13 @@ fn real_dev_server_classified_and_claude_agent_never_offered_for_kill() {
     fs::copy(&exe, &node_exe).unwrap();
 
     let mut dev_child = Command::new(&node_exe)
-        .args(["--exact", "ports_helper_listener_process", "--nocapture", "--skip", "vite dev"])
+        .args([
+            "--exact",
+            "ports_helper_listener_process",
+            "--nocapture",
+            "--skip",
+            "vite dev",
+        ])
         .current_dir(&proj_dir)
         .env("AI_CLEANER_PORTS_BIND", "127.0.0.1:0")
         .stdin(Stdio::piped())
@@ -173,7 +182,10 @@ fn real_dev_server_classified_and_claude_agent_never_offered_for_kill() {
     // Also verify `inspect_ports` runs live against the OS and never surfaces `claude_port` or `self`!
     let live_rep = inspect_ports(std::slice::from_ref(&proj_dir));
     assert!(!live_rep.dev_servers.iter().any(|e| e.port == claude_port));
-    assert!(!live_rep.other_listeners.iter().any(|e| e.port == claude_port));
+    assert!(!live_rep
+        .other_listeners
+        .iter()
+        .any(|e| e.port == claude_port));
 
     // Also verify the real compiled `ai-cleaner` CLI binary detects `dev_port` as a DevServer
     // and NEVER offers `claude_port` in dev_servers or other_listeners!
@@ -288,19 +300,16 @@ fn pid_reuse_toctou_simulation_aborts_before_signalling() {
         .contains("process changed since confirmation"));
 
     // Different cmdline -> aborts with exact message.
-    let err_cmd =
-        verify_toctou_against_live(&snap, Some(1_700_000_000), Some("python server.py")).unwrap_err();
+    let err_cmd = verify_toctou_against_live(&snap, Some(1_700_000_000), Some("python server.py"))
+        .unwrap_err();
     assert!(err_cmd
         .to_string()
         .contains("process changed since confirmation"));
 
     // Live TOCTOU execution against own PID with mismatched start_time MUST abort before signalling!
-    let err_live = execute_kill_with_toctou(
-        &snap,
-        Duration::from_millis(50),
-        Duration::from_millis(50),
-    )
-    .unwrap_err();
+    let err_live =
+        execute_kill_with_toctou(&snap, Duration::from_millis(50), Duration::from_millis(50))
+            .unwrap_err();
     assert!(err_live
         .to_string()
         .contains("process changed since confirmation"));

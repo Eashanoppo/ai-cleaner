@@ -15,7 +15,9 @@ fn fallback_is_never_the_mount_point_itself() {
     let fb = fallback_store_base(mount);
 
     assert_ne!(fb, mount, "fallback must never equal the mount point");
-    let rel = fb.strip_prefix(mount).expect("fallback must sit beneath mount");
+    let rel = fb
+        .strip_prefix(mount)
+        .expect("fallback must sit beneath mount");
     assert!(
         rel.components().count() > 1,
         "fallback must have depth > 1 beneath mount, got {rel:?}"
@@ -33,7 +35,10 @@ fn fallback_is_not_a_single_segment_child_of_the_mount() {
     assert_ne!(fb, mount.join("AI-Cleaner").join("store"));
 
     #[cfg(target_os = "windows")]
-    assert_eq!(fb, mount.join("ProgramData").join("AI-Cleaner").join("store"));
+    assert_eq!(
+        fb,
+        mount.join("ProgramData").join("AI-Cleaner").join("store")
+    );
 
     #[cfg(not(target_os = "windows"))]
     assert_eq!(
@@ -95,7 +100,11 @@ fn fallback_on_an_unwritable_path_fails_loudly() {
         );
     }
 
-    let candidate = ro_dir.join(".local").join("share").join("ai-cleaner").join("store");
+    let candidate = ro_dir
+        .join(".local")
+        .join("share")
+        .join("ai-cleaner")
+        .join("store");
     let err = ensure_writable_store_base(&candidate)
         .expect_err("unwritable store base must fail loudly instead of returning Ok");
     assert!(!err.to_string().is_empty());
@@ -114,7 +123,14 @@ fn fallback_on_an_unwritable_path_fails_loudly() {
                 fs_info.mount_point.display(),
                 shape.display()
             );
-            assert!(shape.strip_prefix(&fs_info.mount_point).unwrap().components().count() > 1);
+            assert!(
+                shape
+                    .strip_prefix(&fs_info.mount_point)
+                    .unwrap()
+                    .components()
+                    .count()
+                    > 1
+            );
             break;
         }
     }

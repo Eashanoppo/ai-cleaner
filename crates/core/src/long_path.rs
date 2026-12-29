@@ -42,7 +42,10 @@ impl std::fmt::Display for PathValidationIssue {
                 write!(f, "trailing dot or space in path component '{component}'")
             }
             Self::IllegalCharacter { component, ch } => {
-                write!(f, "illegal character '{ch:?}' in path component '{component}'")
+                write!(
+                    f,
+                    "illegal character '{ch:?}' in path component '{component}'"
+                )
             }
         }
     }

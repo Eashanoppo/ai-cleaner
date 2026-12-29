@@ -25,9 +25,7 @@ use ai_cleaner_core::git::secrets::{scan_git_history, scan_repo_secrets, SecretS
 use ai_cleaner_core::git::track_push::{
     create_github_repo_with_retry, prepare_track_push_preview, RepoVisibility,
 };
-use ai_cleaner_core::git::{
-    validate_branch_name, validate_remote_url, validate_repo_name,
-};
+use ai_cleaner_core::git::{validate_branch_name, validate_remote_url, validate_repo_name};
 use tempfile::TempDir;
 
 struct MockTransport {
@@ -58,7 +56,11 @@ impl HttpTransport for MockTransport {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "git {:?} failed: {}",
@@ -221,7 +223,10 @@ fn injection_payloads_are_rejected_in_branch_repo_and_remote_url() {
         "bad branch",
         "",
     ] {
-        assert!(validate_branch_name(bad).is_err(), "expected reject for '{bad}'");
+        assert!(
+            validate_branch_name(bad).is_err(),
+            "expected reject for '{bad}'"
+        );
     }
     assert!(validate_branch_name("feature/safe-branch_1").is_ok());
 
@@ -238,7 +243,8 @@ fn injection_payloads_are_rejected_in_branch_repo_and_remote_url() {
 fn include_if_writer_round_trips_config_creates_backup_and_is_idempotent() {
     let dir = TempDir::new().unwrap();
     let gc = dir.path().join(".gitconfig");
-    let orig = "[user]\n\tname = Global\n\temail = global@example.invalid\n[core]\n\tautocrlf = input\n";
+    let orig =
+        "[user]\n\tname = Global\n\temail = global@example.invalid\n[core]\n\tautocrlf = input\n";
     fs::write(&gc, orig).unwrap();
 
     let work_dir = dir.path().join("work");
@@ -304,7 +310,8 @@ fn track_push_defaults_private_detects_nested_repo_and_retries_rate_limits() {
             retry_after_secs: None,
         },
     ]);
-    let url = create_github_repo_with_retry(&transport, &fake_tok, "demo", RepoVisibility::Private, 2)
-        .unwrap();
+    let url =
+        create_github_repo_with_retry(&transport, &fake_tok, "demo", RepoVisibility::Private, 2)
+            .unwrap();
     assert_eq!(url, "https://github.com/acme/demo.git");
 }

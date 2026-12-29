@@ -345,9 +345,17 @@ fn paths_match_or_descendant(candidate: &Path, root: &Path) -> bool {
 }
 
 /// Classify hard-link and reflink support from the reported OS filesystem name.
-pub fn classify_fs(fs_kind: &str, mount_point: &Path, is_readonly: bool) -> (bool, bool, Option<String>) {
+pub fn classify_fs(
+    fs_kind: &str,
+    mount_point: &Path,
+    is_readonly: bool,
+) -> (bool, bool, Option<String>) {
     if is_readonly {
-        return (false, false, Some("filesystem is mounted read-only".to_string()));
+        return (
+            false,
+            false,
+            Some("filesystem is mounted read-only".to_string()),
+        );
     }
 
     let lower = fs_kind.to_ascii_lowercase();
@@ -367,7 +375,10 @@ pub fn classify_fs(fs_kind: &str, mount_point: &Path, is_readonly: bool) -> (boo
             Some("ReFS does not support hard links for deduplication".to_string()),
         );
     }
-    if lower.contains("exfat") || lower.contains("fat32") || lower.contains("vfat") || lower == "fat"
+    if lower.contains("exfat")
+        || lower.contains("fat32")
+        || lower.contains("vfat")
+        || lower == "fat"
     {
         return (
             false,

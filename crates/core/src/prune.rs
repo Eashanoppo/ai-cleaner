@@ -64,14 +64,7 @@ pub const CLASS_A_DIRS: &[&str] = &[
 pub const CLASS_B_DIRS: &[&str] = &["node_modules", ".venv"];
 
 /// Class C directories — NEVER pruned under any circumstance.
-pub const CLASS_C_DIRS: &[&str] = &[
-    "dist",
-    "build",
-    "vendor",
-    "Pods",
-    "DerivedData",
-    "src",
-];
+pub const CLASS_C_DIRS: &[&str] = &["dist", "build", "vendor", "Pods", "DerivedData", "src"];
 
 /// Reason strings emitted honestly during gating.
 pub const REASON_NOT_REPRODUCIBLE: &str = "not reproducible — add a lockfile";
@@ -202,15 +195,9 @@ pub fn evaluate_prune_candidates(project_root: &Path) -> Vec<PruneCandidateDecis
     names.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, path) in names {
-        let is_class_a = CLASS_A_DIRS
-            .iter()
-            .any(|d| name.eq_ignore_ascii_case(d));
-        let is_class_b = CLASS_B_DIRS
-            .iter()
-            .any(|d| name.eq_ignore_ascii_case(d));
-        let is_class_c = CLASS_C_DIRS
-            .iter()
-            .any(|d| name.eq_ignore_ascii_case(d));
+        let is_class_a = CLASS_A_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d));
+        let is_class_b = CLASS_B_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d));
+        let is_class_c = CLASS_C_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d));
 
         let class = if is_class_c {
             PruneClass::ClassC
@@ -227,10 +214,7 @@ pub fn evaluate_prune_candidates(project_root: &Path) -> Vec<PruneCandidateDecis
         let referenced_in_ci = is_referenced_by_ci_or_docker(&ci_text, &name);
 
         let (eligible, skip_reason) = if class == PruneClass::ClassC {
-            (
-                false,
-                Some("Class C directory — never pruned".to_string()),
-            )
+            (false, Some("Class C directory — never pruned".to_string()))
         } else if referenced_in_ci {
             (
                 false,
@@ -309,8 +293,7 @@ pub fn prune_project(
     }
 
     let candidates = evaluate_prune_candidates(&canon_proj);
-    let eligible: Vec<&PruneCandidateDecision> =
-        candidates.iter().filter(|c| c.eligible).collect();
+    let eligible: Vec<&PruneCandidateDecision> = candidates.iter().filter(|c| c.eligible).collect();
     let total_skipped_count = candidates.iter().filter(|c| !c.eligible).count();
 
     if !apply || eligible.is_empty() {
@@ -466,9 +449,11 @@ pub fn prune_project(
         ))?;
         journal.flush_and_sync()?;
 
-        fs::rename(to_extended_path(&src), to_extended_path(&rec.quarantine_path)).map_err(|e| {
-            CleanerError::io(&src, e)
-        })?;
+        fs::rename(
+            to_extended_path(&src),
+            to_extended_path(&rec.quarantine_path),
+        )
+        .map_err(|e| CleanerError::io(&src, e))?;
 
         journal.enqueue(JournalEntry::with_batch(
             &op_id,
@@ -520,11 +505,7 @@ pub fn prune_project(
 /// - Manifest replay: relink/copy verified blobs from store; recreate `__pycache__` empty.
 /// - Missing blob fallback: report exact `"N of M files need a network restore"`,
 ///   then run `npm ci` / `uv sync` and report the real outcome.
-pub fn wake_project(
-    project_root: &Path,
-    store_base: &Path,
-    db: &IndexDb,
-) -> Result<WakeReport> {
+pub fn wake_project(project_root: &Path, store_base: &Path, db: &IndexDb) -> Result<WakeReport> {
     let canon_proj = strip_extended_prefix(project_root);
     let manifest_path = canon_proj.join(".ai-cleaner").join("prune-manifest.json");
     let manifest: PruneManifest = if to_extended_path(&manifest_path).is_file() {
@@ -553,12 +534,14 @@ pub fn wake_project(
     for q in &manifest.quarantined_dirs {
         let dest = canon_proj.join(&q.original_rel_path);
         if to_extended_path(&q.quarantine_path).exists() && !to_extended_path(&dest).exists() {
-            fs::rename(to_extended_path(&q.quarantine_path), to_extended_path(&dest))
-                .map_err(|e| CleanerError::io(&dest, e))?;
+            fs::rename(
+                to_extended_path(&q.quarantine_path),
+                to_extended_path(&dest),
+            )
+            .map_err(|e| CleanerError::io(&dest, e))?;
             dirs_restored_by_rename += 1;
         } else if q.is_empty_cache {
-            fs::create_dir_all(to_extended_path(&dest))
-                .map_err(|e| CleanerError::io(&dest, e))?;
+            fs::create_dir_all(to_extended_path(&dest)).map_err(|e| CleanerError::io(&dest, e))?;
             empty_caches_recreated += 1;
         } else if !to_extended_path(&dest).exists() {
             missing_dirs_needing_replay.insert(q.original_rel_path.clone());
@@ -577,12 +560,13 @@ pub fn wake_project(
             }
             let target = canon_proj.join(&entry.rel_path);
             if let Ok(blob_path) = store.blob_path(&entry.blake3) {
-                if blob_path.exists() && verify_file_blake3(&blob_path, &entry.blake3).is_ok() {
-                    if restore_private_copy(&blob_path, &entry.blake3, &target).is_ok() {
-                        apply_file_mode(&target, entry.mode);
-                        files_relinked_from_store += 1;
-                        continue;
-                    }
+                if blob_path.exists()
+                    && verify_file_blake3(&blob_path, &entry.blake3).is_ok()
+                    && restore_private_copy(&blob_path, &entry.blake3, &target).is_ok()
+                {
+                    apply_file_mode(&target, entry.mode);
+                    files_relinked_from_store += 1;
+                    continue;
                 }
             }
             files_missing_from_store += 1;
@@ -686,7 +670,8 @@ pub fn gc_quarantine(db: &IndexDb, now_secs: u64) -> Result<QuarantineGcReport> 
             let (space, _) = metrics::measure_tree_space(&row.quarantine_path);
             freed = space.unique_inode_bytes;
             if qpath.is_dir() {
-                fs::remove_dir_all(&qpath).map_err(|e| CleanerError::io(&row.quarantine_path, e))?;
+                fs::remove_dir_all(&qpath)
+                    .map_err(|e| CleanerError::io(&row.quarantine_path, e))?;
             } else {
                 fs::remove_file(&qpath).map_err(|e| CleanerError::io(&row.quarantine_path, e))?;
             }

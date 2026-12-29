@@ -152,15 +152,17 @@ pub fn detect_duplicates(
     // Separate store-backed projects first so they are explicitly reported and never
     // treated as having reclaimable node_modules.
     for cand in candidates {
-        if let Some(info) = detect_store_backed_project(&cand.root_path, cand.package_manager.as_deref())
+        if let Some(info) =
+            detect_store_backed_project(&cand.root_path, cand.package_manager.as_deref())
         {
             report.already_store_backed.push(info);
         }
     }
 
     // 1. Exact Git clones grouped by real root-commit SHA read via `gix`.
-    let mut git_groups: BTreeMap<(String, String), Vec<(PathBuf, Option<String>)>> =
-        BTreeMap::new();
+    type GitGroupKey = (String, String);
+    type GitGroupEntry = (PathBuf, Option<String>);
+    let mut git_groups: BTreeMap<GitGroupKey, Vec<GitGroupEntry>> = BTreeMap::new();
     let mut non_git_paths: Vec<PathBuf> = Vec::new();
 
     for cand in candidates {
@@ -218,13 +220,12 @@ pub fn detect_duplicates(
             continue;
         }
 
-        let (reclaimable, file_shared) =
-            measure_duplicate_trees_reclaimable_allocated(
-                &distinct_members
-                    .iter()
-                    .map(|(p, _)| p.clone())
-                    .collect::<Vec<_>>(),
-            );
+        let (reclaimable, file_shared) = measure_duplicate_trees_reclaimable_allocated(
+            &distinct_members
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect::<Vec<_>>(),
+        );
         report.already_shared_paths = report.already_shared_paths.saturating_add(file_shared);
         let total_shared = group_shared.saturating_add(file_shared);
 
@@ -285,7 +286,9 @@ pub fn detect_duplicates(
             let similarity = if a.tree_hash == b.tree_hash {
                 100u8
             } else {
-                (((matching as f64) / (union as f64)) * 100.0).round().clamp(0.0, 100.0) as u8
+                (((matching as f64) / (union as f64)) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
             };
 
             if similarity < min_fuzzy_similarity {
@@ -348,8 +351,12 @@ pub fn detect_duplicates(
         }
     }
 
-    report.already_store_backed.sort_by(|a, b| a.project_root.cmp(&b.project_root));
-    report.exact_git_clones.sort_by(|a, b| a.root_commit_sha.cmp(&b.root_commit_sha));
+    report
+        .already_store_backed
+        .sort_by(|a, b| a.project_root.cmp(&b.project_root));
+    report
+        .exact_git_clones
+        .sort_by(|a, b| a.root_commit_sha.cmp(&b.root_commit_sha));
     report.fuzzy_duplicates.sort_by(|a, b| {
         b.similarity
             .cmp(&a.similarity)
@@ -421,9 +428,7 @@ pub fn detect_store_backed_project(
         });
     }
 
-    if known_pm == Some("bun")
-        || ext.join("bun.lock").is_file()
-        || ext.join("bun.lockb").is_file()
+    if known_pm == Some("bun") || ext.join("bun.lock").is_file() || ext.join("bun.lockb").is_file()
     {
         return Some(StoreBackedInfo {
             project_root: strip_extended_prefix(project_root),
@@ -587,7 +592,10 @@ fn measure_duplicate_trees_reclaimable_allocated(roots: &[PathBuf]) -> (u64, u64
                 .map(|c| c.as_os_str().to_string_lossy().to_string())
                 .collect::<Vec<_>>()
                 .join("/");
-            by_rel_path.entry(rel_norm).or_default().push((inode, alloc));
+            by_rel_path
+                .entry(rel_norm)
+                .or_default()
+                .push((inode, alloc));
         }
     }
 
@@ -622,8 +630,9 @@ fn blake3_file_streaming(path: &Path) -> std::io::Result<String> {
 pub fn estimate_reclaimable_npm_allocated(
     project_roots: &[(PathBuf, Option<String>)],
 ) -> (u64, u64, usize) {
-    let mut by_size_name: HashMap<(u64, String), Vec<(PathBuf, Option<InodeKey>, u64)>> =
-        HashMap::new();
+    type SizeNameKey = (u64, String);
+    type SizeNameEntry = (PathBuf, Option<InodeKey>, u64);
+    let mut by_size_name: HashMap<SizeNameKey, Vec<SizeNameEntry>> = HashMap::new();
     let mut store_backed_count: usize = 0;
 
     for (root, pm) in project_roots {

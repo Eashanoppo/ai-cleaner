@@ -375,7 +375,8 @@ pub fn build_dedupe_plan(
         });
     }
 
-    if proj_fs.device_hex != store_fs.device_hex || proj_fs.btrfs_subvol_id != store_fs.btrfs_subvol_id
+    if proj_fs.device_hex != store_fs.device_hex
+        || proj_fs.btrfs_subvol_id != store_fs.btrfs_subvol_id
     {
         return Err(CleanerError::PreconditionFailed {
             project: canon_proj,
@@ -557,7 +558,8 @@ pub fn build_dedupe_plan(
                             allocated_bytes: allocated,
                             action: PlannedFileAction::AlreadyLinkedNoOp,
                             target_shard_index: 0,
-                            current_blob_link_count: sys::query_link_count(&primary_blob).unwrap_or(1),
+                            current_blob_link_count: sys::query_link_count(&primary_blob)
+                                .unwrap_or(1),
                             provenance,
                         });
                         continue;
@@ -566,17 +568,16 @@ pub fn build_dedupe_plan(
             }
 
             // Pick an eligible shard or plan creating a new shard copy if >= threshold.
-            let (shard_idx, cur_links, action, already_linked_to_shard) =
-                simulate_shard_selection(
-                    &blobs_dir,
-                    &digest,
-                    shard_threshold,
-                    max_links,
-                    target_inode.as_ref(),
-                    &mut planned_shard_counts,
-                    &mut new_blobs_map,
-                    allocated,
-                )?;
+            let (shard_idx, cur_links, action, already_linked_to_shard) = simulate_shard_selection(
+                &blobs_dir,
+                &digest,
+                shard_threshold,
+                max_links,
+                target_inode.as_ref(),
+                &mut planned_shard_counts,
+                &mut new_blobs_map,
+                allocated,
+            )?;
 
             if already_linked_to_shard {
                 ops.push(DedupeFileOp {
@@ -731,24 +732,34 @@ fn simulate_shard_selection(
 
         let real_links = sys::query_link_count(&candidate).unwrap_or(1);
         let key = (digest.to_string(), shard_idx);
-        let simulated_links = *planned_shard_counts.entry(key.clone()).or_insert(real_links);
+        let simulated_links = *planned_shard_counts
+            .entry(key.clone())
+            .or_insert(real_links);
 
         let limit = shard_threshold.unwrap_or(max_links);
         if simulated_links < limit {
             *planned_shard_counts.get_mut(&key).unwrap() = simulated_links + 1;
-            return Ok((shard_idx, simulated_links, PlannedFileAction::LinkExisting, false));
+            return Ok((
+                shard_idx,
+                simulated_links,
+                PlannedFileAction::LinkExisting,
+                false,
+            ));
         }
 
-        shard_idx = shard_idx.checked_add(1).ok_or_else(|| {
-            CleanerError::Config("blob shard index overflowed u32".to_string())
-        })?;
+        shard_idx = shard_idx
+            .checked_add(1)
+            .ok_or_else(|| CleanerError::Config("blob shard index overflowed u32".to_string()))?;
     }
 }
 
 /// Read the real enclosing package's `package.json` (`name`, `version`) and
 /// compute `inner_path` relative to that package directory so drift repair can
 /// locate and verify the exact upstream npm tarball file.
-pub fn extract_npm_provenance(project_root: &Path, target_file: &Path) -> Option<PackageProvenance> {
+pub fn extract_npm_provenance(
+    project_root: &Path,
+    target_file: &Path,
+) -> Option<PackageProvenance> {
     let nm_root = project_root.join("node_modules");
     let rel_from_nm = target_file.strip_prefix(&nm_root).ok()?;
 

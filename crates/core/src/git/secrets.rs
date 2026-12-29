@@ -385,7 +385,9 @@ fn scan_text_line(
 fn classify_token_rule(token: &str) -> Option<(&'static str, SecretSeverity, &'static str)> {
     if token.starts_with("AKIA")
         && token.len() == 20
-        && token[4..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && token[4..]
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
     {
         return Some((
             "aws-access-key",

@@ -265,7 +265,8 @@ fn replace_or_append_block(
     marker_end: &str,
     new_block: &str,
 ) -> String {
-    if let (Some(start_idx), Some(end_idx)) = (original.find(marker_start), original.find(marker_end))
+    if let (Some(start_idx), Some(end_idx)) =
+        (original.find(marker_start), original.find(marker_end))
     {
         if end_idx >= start_idx {
             let after_end = end_idx + marker_end.len();

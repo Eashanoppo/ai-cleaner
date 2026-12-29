@@ -90,10 +90,8 @@ fn create_npm_fixture(proj: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::os::windows::fs::symlink_file(
-            pkg_a.join("index.js"),
-            bin_dir.join("demo-cli"),
-        );
+        let _ =
+            std::os::windows::fs::symlink_file(pkg_a.join("index.js"), bin_dir.join("demo-cli"));
     }
 }
 
@@ -352,7 +350,11 @@ fn crash_injection_100_iterations_preserves_byte_identical_tree() {
         fs::create_dir_all(&pkg).unwrap();
         fs::write(proj.join("package.json"), r#"{"name":"crash"}"#).unwrap();
         fs::write(proj.join("package-lock.json"), "{}").unwrap();
-        fs::write(pkg.join("package.json"), r#"{"name":"heavy-pkg","version":"1.0.0"}"#).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"heavy-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
         for f in 0..12 {
             fs::write(
                 pkg.join(format!("mod_{f}.js")),

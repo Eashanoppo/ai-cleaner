@@ -57,11 +57,17 @@ impl fmt::Display for PreconditionReason {
                 )
             }
             Self::NoLockfile => {
-                write!(f, "project has no lockfile guaranteeing reproducible restore")
+                write!(
+                    f,
+                    "project has no lockfile guaranteeing reproducible restore"
+                )
             }
             Self::ReadOnlyMount => write!(f, "filesystem is mounted read-only"),
             Self::CrossVolume => {
-                write!(f, "operation would cross filesystem or subvolume boundaries")
+                write!(
+                    f,
+                    "operation would cross filesystem or subvolume boundaries"
+                )
             }
             Self::InsufficientSpace { need, have } => {
                 write!(

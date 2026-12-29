@@ -375,7 +375,9 @@ impl ContentStore {
 
         let (blob_space, _) = metrics::measure_tree_space(&self.blobs_dir);
         let (quar_space, _) = metrics::measure_tree_space(&self.quarantine_dir);
-        let journal_bytes = fs::metadata(&self.journal_path).map(|m| m.len()).unwrap_or(0);
+        let journal_bytes = fs::metadata(&self.journal_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         let journal_entries = WriteAheadJournal::read_all(&self.journal_path)
             .map(|v| v.len())
             .unwrap_or(0);
@@ -564,7 +566,8 @@ impl ContentStore {
 
         let meta = StoreMetaDb::open(&self.meta_db_path)?;
         let protected = meta.blobs_protected_by_unrestored_manifests()?;
-        let age_cutoff = now_secs.saturating_sub((gc_after_days as u64).saturating_mul(SECS_PER_DAY));
+        let age_cutoff =
+            now_secs.saturating_sub((gc_after_days as u64).saturating_mul(SECS_PER_DAY));
         let cap_bytes = size_cap_gb.saturating_mul(BYTES_PER_GIB);
 
         let candidates = meta.list_zero_refcount_blobs_lru()?;
@@ -644,11 +647,8 @@ impl ContentStore {
 
         let meta = StoreMetaDb::open(&self.meta_db_path)?;
         let verified_batches = meta.list_verified_batches()?;
-        let compact = WriteAheadJournal::compact_if_needed(
-            &self.journal_path,
-            &verified_batches,
-            true,
-        )?;
+        let compact =
+            WriteAheadJournal::compact_if_needed(&self.journal_path, &verified_batches, true)?;
         report.journal_compacted = compact.compacted;
         report.journal_entries_pruned =
             compact.entries_before.saturating_sub(compact.entries_after);
@@ -805,7 +805,12 @@ impl StoreMetaDb {
         Ok(())
     }
 
-    pub fn record_shard(&self, blake3_hex: &str, shard_index: u32, shard_path: &Path) -> Result<()> {
+    pub fn record_shard(
+        &self,
+        blake3_hex: &str,
+        shard_index: u32,
+        shard_path: &Path,
+    ) -> Result<()> {
         let now = unix_now_secs() as i64;
         let lower = blake3_hex.to_ascii_lowercase();
         self.conn.execute(
@@ -832,7 +837,9 @@ impl StoreMetaDb {
     }
 
     pub fn list_verified_batches(&self) -> Result<BTreeSet<String>> {
-        let mut stmt = self.conn.prepare("SELECT batch_id FROM verified_batches;")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT batch_id FROM verified_batches;")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut set = BTreeSet::new();
         for r in rows {
@@ -890,9 +897,9 @@ impl StoreMetaDb {
     }
 
     pub fn refcount_histogram(&self) -> Result<BTreeMap<u64, u64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT refcount, COUNT(*) FROM blobs GROUP BY refcount ORDER BY refcount ASC;")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT refcount, COUNT(*) FROM blobs GROUP BY refcount ORDER BY refcount ASC;",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         let mut hist = BTreeMap::new();
         for r in rows {
@@ -903,7 +910,9 @@ impl StoreMetaDb {
     }
 
     pub fn list_blob_digests(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("SELECT blake3 FROM blobs ORDER BY blake3 ASC;")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blake3 FROM blobs ORDER BY blake3 ASC;")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for r in rows {
@@ -980,9 +989,9 @@ impl StoreMetaDb {
     }
 
     fn blobs_protected_by_unrestored_manifests(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT manifest_json FROM prune_manifests WHERE restored_at IS NULL;",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT manifest_json FROM prune_manifests WHERE restored_at IS NULL;")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut protected = HashSet::new();
         for r in rows {
@@ -1059,7 +1068,11 @@ fn enumerate_disk_blobs(blobs_dir: &Path) -> Vec<(String, u32, PathBuf)> {
     if !blobs_dir.is_dir() {
         return out;
     }
-    for entry in WalkDir::new(blobs_dir).follow_links(false).into_iter().flatten() {
+    for entry in WalkDir::new(blobs_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
         if !entry.file_type().is_file() {
             continue;
         }

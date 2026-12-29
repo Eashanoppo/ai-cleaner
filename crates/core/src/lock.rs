@@ -101,7 +101,9 @@ impl WriterLock {
                 if let Some(existing) = read_metadata_from_file(&file) {
                     let now = unix_now_secs();
                     let alive = is_pid_alive(existing.pid, existing.start_time);
-                    if existing.pid != std::process::id() && !is_stale(&existing, now, alive) && alive
+                    if existing.pid != std::process::id()
+                        && !is_stale(&existing, now, alive)
+                        && alive
                     {
                         let _ = FileExt::unlock(&file);
                         return Err(CleanerError::LockHeld {
@@ -290,8 +292,8 @@ fn open_lock_file(path: &Path) -> Result<File> {
 }
 
 fn write_metadata(file: &mut File, meta: &LockMetadata, path: &Path) -> Result<()> {
-    let encoded = serde_json::to_vec(meta)
-        .map_err(|e| CleanerError::Serialization(e.to_string()))?;
+    let encoded =
+        serde_json::to_vec(meta).map_err(|e| CleanerError::Serialization(e.to_string()))?;
     file.set_len(0).map_err(|e| CleanerError::io(path, e))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| CleanerError::io(path, e))?;

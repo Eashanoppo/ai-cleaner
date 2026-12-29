@@ -407,12 +407,16 @@ impl WriteAheadJournal {
         let parent = path.parent().ok_or_else(|| {
             CleanerError::io(
                 path,
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "journal path has no parent"),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "journal path has no parent",
+                ),
             )
         })?;
         let tmp_path = parent.join(format!(".journal-compact-{}.tmp", Uuid::new_v4()));
         {
-            let mut tmp_file = File::create(&tmp_path).map_err(|e| CleanerError::io(&tmp_path, e))?;
+            let mut tmp_file =
+                File::create(&tmp_path).map_err(|e| CleanerError::io(&tmp_path, e))?;
             let mut buf = Vec::with_capacity(retained.len() * 160);
             for entry in &retained {
                 let line = serde_json::to_vec(entry)

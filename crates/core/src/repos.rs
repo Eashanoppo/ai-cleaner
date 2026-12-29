@@ -43,7 +43,11 @@ pub struct RepoEntry {
 
 /// Inspect a single Git repository on disk using `gix` and return its remotes
 /// (credentials stripped) and real root-commit SHA.
-pub fn inspect_git_repo(root_path: &Path, is_worktree: bool, package_manager: Option<String>) -> Option<RepoEntry> {
+pub fn inspect_git_repo(
+    root_path: &Path,
+    is_worktree: bool,
+    package_manager: Option<String>,
+) -> Option<RepoEntry> {
     let ext = to_extended_path(root_path);
     let repo = gix::open(&ext).ok()?;
 
@@ -106,9 +110,7 @@ pub fn strip_url_credentials(raw_url: &str) -> String {
     for scheme in ["https://", "http://", "ssh://", "git://"] {
         if let Some(rest) = trimmed.strip_prefix(scheme) {
             // Find the authority segment before the first `/`, `?`, or `#`.
-            let split_idx = rest
-                .find(['/', '?', '#'])
-                .unwrap_or(rest.len());
+            let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let (authority, tail) = rest.split_at(split_idx);
             let clean_authority = authority
                 .rsplit_once('@')
@@ -131,7 +133,9 @@ pub fn strip_url_credentials(raw_url: &str) -> String {
 }
 
 /// Extract `(host, owner, repo)` from an already credential-stripped remote URL.
-pub fn parse_host_owner_repo(sanitized_url: &str) -> (Option<String>, Option<String>, Option<String>) {
+pub fn parse_host_owner_repo(
+    sanitized_url: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     for scheme in ["https://", "http://", "ssh://", "git://"] {
         if let Some(rest) = sanitized_url.strip_prefix(scheme) {
             let clean = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
@@ -152,7 +156,10 @@ pub fn parse_host_owner_repo(sanitized_url: &str) -> (Option<String>, Option<Str
     (None, None, None)
 }
 
-fn split_host_owner_repo(host: &str, path: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn split_host_owner_repo(
+    host: &str,
+    path: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = path.trim_matches('/').trim_end_matches(".git");
     let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     if host.is_empty() || segs.len() < 2 {

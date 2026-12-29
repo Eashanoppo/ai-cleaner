@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,15 +27,14 @@ use ai_cleaner_core::env_setup::{
 };
 use ai_cleaner_core::lock::{unix_now_secs, WriterLock};
 use ai_cleaner_core::ports::{
-    execute_kill_with_toctou, KillTargetSnapshot, GRACEFUL_WAIT_SECS,
-    SUPERVISOR_REBIND_WINDOW_SECS,
+    execute_kill_with_toctou, KillTargetSnapshot, GRACEFUL_WAIT_SECS, SUPERVISOR_REBIND_WINDOW_SECS,
 };
-use ai_cleaner_core::sys::SocketProtocol;
 use ai_cleaner_core::prune::{
     evaluate_prune_candidates, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS,
 };
 use ai_cleaner_core::scanner::{run_scan, ScanMode, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH};
 use ai_cleaner_core::store::discover_stores;
+use ai_cleaner_core::sys::SocketProtocol;
 use ai_cleaner_gui_bridge::{
     ConfigUpdateDto, DaemonEventDto, DaemonStatusDto, IpcRequest, IpcResponse, IPC_PROTOCOL_VERSION,
 };
@@ -209,8 +208,12 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
     let config = Arc::new(loaded.config);
     let store_base = config.resolve_store_root(paths);
 
-    let db = IndexDb::open(&paths.db_file)
-        .with_context(|| format!("failed to open index database at {}", paths.db_file.display()))?;
+    let db = IndexDb::open(&paths.db_file).with_context(|| {
+        format!(
+            "failed to open index database at {}",
+            paths.db_file.display()
+        )
+    })?;
     let initial_roots: Vec<PathBuf> = db
         .load_indexed_projects()
         .unwrap_or_default()
@@ -226,8 +229,8 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
 
     // Bind strictly to loopback (127.0.0.1:0) on Windows or Unix domain socket path file.
     // Zero external interfaces bound or contacted (Reality Mandate R4).
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .context("failed to bind local loopback IPC listener")?;
+    let listener =
+        TcpListener::bind("127.0.0.1:0").context("failed to bind local loopback IPC listener")?;
     let local_addr = listener.local_addr()?.to_string();
     listener
         .set_nonblocking(true)
@@ -275,9 +278,10 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
     let watcher_handle = thread::spawn(move || {
         while !w_shutdown.load(Ordering::Relaxed) {
             let on_battery = is_on_battery();
-            w_state
-                .paused_on_battery
-                .store(w_config.scan.pause_on_battery && on_battery, Ordering::Relaxed);
+            w_state.paused_on_battery.store(
+                w_config.scan.pause_on_battery && on_battery,
+                Ordering::Relaxed,
+            );
 
             if !w_state.paused_on_battery.load(Ordering::Relaxed) {
                 watch_project_roots_depth1(&w_state);
@@ -354,7 +358,9 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
     if let Ok(db_guard) = db.lock() {
         let _ = db_guard
             .connection()
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| r.get::<_, i64>(0));
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                r.get::<_, i64>(0)
+            });
     }
     for st in discover_stores(&store_base) {
         let _ = st.vacuum(unix_now_secs());
@@ -414,7 +420,7 @@ fn run_scheduled_checks(
     db: &Arc<Mutex<IndexDb>>,
     config: &Config,
     state: &DaemonState,
-    store_base: &PathBuf,
+    store_base: &Path,
 ) {
     let now = unix_now_secs();
     let day14_cutoff = now.saturating_sub((config.prune.notify_after_days as u64) * SECS_PER_DAY);
@@ -443,7 +449,12 @@ fn run_scheduled_checks(
     }
 
     // Day-14 digest: at most one notification per 24h, honoring quiet hours.
-    if day14_candidates > 0 && is_within_quiet_hours(&config.prune.quiet_hours.start, &config.prune.quiet_hours.end) {
+    if day14_candidates > 0
+        && is_within_quiet_hours(
+            &config.prune.quiet_hours.start,
+            &config.prune.quiet_hours.end,
+        )
+    {
         let should_send = db
             .lock()
             .ok()
@@ -464,7 +475,10 @@ fn run_scheduled_checks(
     }
 
     // Day-30 auto-prune ONLY runs when `[prune] enable_auto = true`.
-    if config.prune.enable_auto && !day30_candidates.is_empty() && state.try_claim_job("auto_prune").is_ok() {
+    if config.prune.enable_auto
+        && !day30_candidates.is_empty()
+        && state.try_claim_job("auto_prune").is_ok()
+    {
         for proj_root in day30_candidates {
             if let Ok(mut db_guard) = db.lock() {
                 if let Err(err) = prune_project(
@@ -561,7 +575,9 @@ fn handle_client(
                         Some(0),
                         None,
                     );
-                    let target = path.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+                    let target = path
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."));
                     match job_kind.as_str() {
                         "scan" => {
                             let req = ScanRequest {
@@ -589,7 +605,8 @@ fn handle_client(
                                     let _ = g.record_scan_report(&rep);
                                 }
                                 if let Ok(mut roots) = j_state.watched_roots.lock() {
-                                    *roots = rep.projects.iter().map(|p| p.root_path.clone()).collect();
+                                    *roots =
+                                        rep.projects.iter().map(|p| p.root_path.clone()).collect();
                                 }
                             }
                         }
@@ -604,7 +621,10 @@ fn handle_client(
                                         true,
                                     );
                                 } else {
-                                    warn!("refusing prune for unindexed path: {}", target.display());
+                                    warn!(
+                                        "refusing prune for unindexed path: {}",
+                                        target.display()
+                                    );
                                 }
                             }
                         }
@@ -641,7 +661,15 @@ fn handle_client(
         Ok(IpcRequest::ApplyDedupe {
             project_root,
             confirmed_yes,
-        }) => handle_apply_dedupe(db, config, state, paths, store_base, &project_root, confirmed_yes),
+        }) => handle_apply_dedupe(
+            db,
+            config,
+            state,
+            paths,
+            store_base,
+            &project_root,
+            confirmed_yes,
+        ),
         Ok(IpcRequest::ApplyPrune {
             project_root,
             confirmed_yes,
@@ -669,11 +697,26 @@ fn handle_client(
             expected_pid,
             expected_start_time,
             expected_cmdline,
-        }) => handle_kill_port(db, state, port, expected_pid, expected_start_time, &expected_cmdline),
+        }) => handle_kill_port(
+            db,
+            state,
+            port,
+            expected_pid,
+            expected_start_time,
+            &expected_cmdline,
+        ),
         Ok(IpcRequest::UninstallPurge {
             purge_store,
             confirmed_yes,
-        }) => handle_uninstall_purge(db, state, paths, store_base, purge_store, confirmed_yes, shutdown),
+        }) => handle_uninstall_purge(
+            db,
+            state,
+            paths,
+            store_base,
+            purge_store,
+            confirmed_yes,
+            shutdown,
+        ),
         Ok(IpcRequest::Shutdown) => {
             shutdown.store(true, Ordering::Relaxed);
             IpcResponse::ShuttingDown {
@@ -729,7 +772,7 @@ fn handle_apply_dedupe(
     config: &Arc<Config>,
     state: &Arc<DaemonState>,
     paths: &AppPaths,
-    store_base: &PathBuf,
+    store_base: &Path,
     project_root: &str,
     confirmed_yes: bool,
 ) -> IpcResponse {
@@ -743,7 +786,11 @@ fn handle_apply_dedupe(
         return ipc_err(e);
     }
     let proj_path = PathBuf::from(project_root);
-    let excluded = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_base.clone()];
+    let excluded = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_base.to_path_buf(),
+    ];
     let cancel = AtomicBool::new(false);
     let result = {
         let Ok(mut db_guard) = db.lock() else {
@@ -795,7 +842,7 @@ fn handle_apply_dedupe(
 fn handle_apply_prune(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
-    store_base: &PathBuf,
+    store_base: &Path,
     project_root: &str,
     confirmed_yes: bool,
 ) -> IpcResponse {
@@ -846,7 +893,7 @@ fn handle_apply_prune(
 fn handle_wake_project(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
-    store_base: &PathBuf,
+    store_base: &Path,
     project_root: &str,
 ) -> IpcResponse {
     if project_root.is_empty() || project_root.contains('\0') {
@@ -888,7 +935,7 @@ fn handle_wake_project(
 fn handle_undo_batch(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
-    store_base: &PathBuf,
+    store_base: &Path,
     batch_id: Option<&str>,
 ) -> IpcResponse {
     if let Some(b) = batch_id {
@@ -954,9 +1001,12 @@ fn handle_sweep_caches(
     let mut total_reclaimed = 0u64;
     let mut swept_names = Vec::new();
     for cat in categories {
-        match sweep_caches(Some(cat.as_str()), true, &|entry| entry.open_handle_pids.is_empty()) {
+        match sweep_caches(Some(cat.as_str()), true, &|entry| {
+            entry.open_handle_pids.is_empty()
+        }) {
             Ok(rep) => {
-                total_reclaimed = total_reclaimed.saturating_add(rep.total_reclaimed_allocated_bytes);
+                total_reclaimed =
+                    total_reclaimed.saturating_add(rep.total_reclaimed_allocated_bytes);
                 for c in rep.categories {
                     if c.swept {
                         swept_names.push(c.category);
@@ -987,7 +1037,7 @@ fn handle_sweep_caches(
 fn handle_apply_env_setup(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
-    store_base: &PathBuf,
+    store_base: &Path,
     confirmed_yes: bool,
 ) -> IpcResponse {
     if !confirmed_yes {
@@ -1226,8 +1276,8 @@ fn send_ipc(paths: &AppPaths, req: &IpcRequest) -> Result<IpcResponse> {
         )
     })?;
     let addr = addr.trim();
-    let mut stream =
-        TcpStream::connect(addr).with_context(|| format!("failed to connect to daemon at {addr}"))?;
+    let mut stream = TcpStream::connect(addr)
+        .with_context(|| format!("failed to connect to daemon at {addr}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -1367,8 +1417,11 @@ fn install_autostart() -> Result<()> {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        println!("Installed Windows logon task '{AUTOSTART_ID}' -> {}", exe.display());
-        return Ok(());
+        println!(
+            "Installed Windows logon task '{AUTOSTART_ID}' -> {}",
+            exe.display()
+        );
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -1386,7 +1439,7 @@ fn install_autostart() -> Result<()> {
             .args(["--user", "enable", "--now", "ai-cleaner.service"])
             .status();
         println!("Installed systemd user unit at {}", unit_path.display());
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -1400,7 +1453,7 @@ fn install_autostart() -> Result<()> {
         );
         fs::write(&plist_path, plist)?;
         println!("Installed macOS LaunchAgent at {}", plist_path.display());
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -1418,7 +1471,7 @@ fn uninstall_autostart() -> Result<()> {
             );
         }
         println!("Removed Windows logon task '{AUTOSTART_ID}'");
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -1430,7 +1483,7 @@ fn uninstall_autostart() -> Result<()> {
             let _ = fs::remove_file(&unit_path);
         }
         println!("Removed systemd user unit ai-cleaner.service");
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -1440,6 +1493,6 @@ fn uninstall_autostart() -> Result<()> {
             let _ = fs::remove_file(&plist_path);
         }
         println!("Removed macOS LaunchAgent com.ai-cleaner.daemon.plist");
-        return Ok(());
+        Ok(())
     }
 }

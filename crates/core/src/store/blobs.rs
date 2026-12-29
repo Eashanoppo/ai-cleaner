@@ -258,7 +258,8 @@ pub fn select_or_create_shard(
         if !candidate.exists() {
             // Create a fresh master COPY with a brand-new inode (NEVER hard_link!).
             verify_file_blake3(&primary, &lower)?;
-            let (_hex, _bytes) = ingest_copy_verified(&primary, blobs_dir, &candidate, Some(&lower))?;
+            let (_hex, _bytes) =
+                ingest_copy_verified(&primary, blobs_dir, &candidate, Some(&lower))?;
             let new_links = sys::query_link_count(&candidate).unwrap_or(1);
             return Ok(ShardTarget {
                 digest_hex: lower,
@@ -278,9 +279,9 @@ pub fn select_or_create_shard(
                 newly_created_shard: false,
             });
         }
-        shard_idx = shard_idx.checked_add(1).ok_or_else(|| {
-            CleanerError::Config("blob shard index overflowed u32".to_string())
-        })?;
+        shard_idx = shard_idx
+            .checked_add(1)
+            .ok_or_else(|| CleanerError::Config("blob shard index overflowed u32".to_string()))?;
     }
 }
 
@@ -298,7 +299,8 @@ pub fn restore_private_copy(blob_path: &Path, digest_hex: &str, target: &Path) -
     fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
 
     let tmp_target = parent.join(format!(".ai-cleaner-undo-{}", Uuid::new_v4()));
-    let mut reader = File::open(to_extended_path(blob_path)).map_err(|e| CleanerError::io(blob_path, e))?;
+    let mut reader =
+        File::open(to_extended_path(blob_path)).map_err(|e| CleanerError::io(blob_path, e))?;
     let mut writer = File::create(&tmp_target).map_err(|e| CleanerError::io(&tmp_target, e))?;
 
     let mut hasher = blake3::Hasher::new();

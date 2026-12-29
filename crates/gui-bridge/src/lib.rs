@@ -110,17 +110,48 @@ pub enum IpcRequest {
     Ping,
     Status,
     Subscribe,
-    StartJob { kind: String, path: Option<String> },
-    ApplyDedupe { project_root: String, confirmed_yes: bool },
-    ApplyPrune { project_root: String, confirmed_yes: bool },
-    WakeProject { project_root: String },
-    UndoBatch { batch_id: Option<String> },
-    SweepCaches { categories: Vec<String>, confirmed_yes: bool },
-    ApplyEnvSetup { include_agents: bool, confirmed_yes: bool },
-    RevertEnvSetup { confirmed_yes: bool },
-    UpdateConfig { update: ConfigUpdateDto },
-    KillPort { port: u16, expected_pid: u32, expected_start_time: Option<u64>, expected_cmdline: String },
-    UninstallPurge { purge_store: bool, confirmed_yes: bool },
+    StartJob {
+        kind: String,
+        path: Option<String>,
+    },
+    ApplyDedupe {
+        project_root: String,
+        confirmed_yes: bool,
+    },
+    ApplyPrune {
+        project_root: String,
+        confirmed_yes: bool,
+    },
+    WakeProject {
+        project_root: String,
+    },
+    UndoBatch {
+        batch_id: Option<String>,
+    },
+    SweepCaches {
+        categories: Vec<String>,
+        confirmed_yes: bool,
+    },
+    ApplyEnvSetup {
+        include_agents: bool,
+        confirmed_yes: bool,
+    },
+    RevertEnvSetup {
+        confirmed_yes: bool,
+    },
+    UpdateConfig {
+        update: ConfigUpdateDto,
+    },
+    KillPort {
+        port: u16,
+        expected_pid: u32,
+        expected_start_time: Option<u64>,
+        expected_cmdline: String,
+    },
+    UninstallPurge {
+        purge_store: bool,
+        confirmed_yes: bool,
+    },
     Shutdown,
 }
 
@@ -128,13 +159,35 @@ pub enum IpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IpcResponse {
-    Pong { pid: u32, protocol_version: u32 },
-    Ok { daemon: DaemonStatusDto, protocol_version: u32 },
-    JobAccepted { kind: String, protocol_version: u32 },
-    ActionOk { kind: String, summary: String, undo_token: Option<String>, payload_json: Option<String>, protocol_version: u32 },
-    Event { event: DaemonEventDto },
-    ShuttingDown { protocol_version: u32 },
-    Error { message: String, protocol_version: u32 },
+    Pong {
+        pid: u32,
+        protocol_version: u32,
+    },
+    Ok {
+        daemon: DaemonStatusDto,
+        protocol_version: u32,
+    },
+    JobAccepted {
+        kind: String,
+        protocol_version: u32,
+    },
+    ActionOk {
+        kind: String,
+        summary: String,
+        undo_token: Option<String>,
+        payload_json: Option<String>,
+        protocol_version: u32,
+    },
+    Event {
+        event: DaemonEventDto,
+    },
+    ShuttingDown {
+        protocol_version: u32,
+    },
+    Error {
+        message: String,
+        protocol_version: u32,
+    },
 }
 
 /// Snapshot of database health and exact table row counts.
