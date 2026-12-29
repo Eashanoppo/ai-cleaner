@@ -34,6 +34,7 @@ pub const SUPERVISOR_REBIND_WINDOW_SECS: u64 = 5;
 /// Hard-excluded AI agents and language servers — NEVER flag, NEVER kill.
 pub const HARD_EXCLUDED_PATTERNS: &[&str] = &[
     "claude",
+    "cursor",
     "cursor-agent",
     "opencode",
     "antigravity",
@@ -181,6 +182,8 @@ pub struct KillTargetSnapshot {
     pub protocol: SocketProtocol,
     pub pid: u32,
     pub process_name: String,
+    #[serde(default)]
+    pub exe_path: Option<PathBuf>,
     pub start_time: u64,
     pub cmdline: String,
     pub project_root: Option<PathBuf>,
@@ -519,11 +522,12 @@ pub fn matches_hard_excluded_pattern(
     None
 }
 
-/// Pure TOCTOU check verifying live OS `(start_time, cmdline)` still matches the confirmed snapshot.
+/// Pure TOCTOU check verifying live OS `(start_time, cmdline, exe_path)` still matches the confirmed snapshot.
 pub fn verify_toctou_against_live(
     snapshot: &KillTargetSnapshot,
     live_start_time: Option<u64>,
     live_cmdline: Option<&str>,
+    live_exe_path: Option<&Path>,
 ) -> Result<()> {
     let (Some(ls), Some(lc)) = (live_start_time, live_cmdline) else {
         return Err(CleanerError::Config(
@@ -535,14 +539,21 @@ pub fn verify_toctou_against_live(
             "process changed since confirmation".to_string(),
         ));
     }
+    if let Some(ref expected_exe) = snapshot.exe_path {
+        if live_exe_path != Some(expected_exe.as_path()) {
+            return Err(CleanerError::Config(
+                "process changed since confirmation (executable path mismatch)".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Capture live `(start_time, cmdline)` from the OS for `pid`.
-pub fn read_live_process_identity(pid: u32) -> (Option<u64>, Option<String>) {
-    let (os_start, _) = sys::query_process_times_and_image(pid);
+/// Capture live `(start_time, cmdline, exe_path)` from the OS for `pid`.
+pub fn read_live_process_identity(pid: u32) -> (Option<u64>, Option<String>, Option<PathBuf>) {
+    let (os_start, os_image) = sys::query_process_times_and_image(pid);
     let Ok(mut sys_proc) = System::new() else {
-        return (None, None);
+        return (None, None, None);
     };
     let spid = Pid::from_u32(pid);
     sys_proc.refresh_processes_specifics(
@@ -551,7 +562,7 @@ pub fn read_live_process_identity(pid: u32) -> (Option<u64>, Option<String>) {
         ProcessRefreshKind::everything().with_cmd(UpdateKind::Always),
     );
     let Some(proc_info) = sys_proc.process(spid) else {
-        return (None, None);
+        return (None, None, None);
     };
     let start = os_start.unwrap_or_else(|| proc_info.start_time());
     let cmd = proc_info
@@ -560,7 +571,8 @@ pub fn read_live_process_identity(pid: u32) -> (Option<u64>, Option<String>) {
         .map(|s| s.to_string_lossy().to_string())
         .collect::<Vec<_>>()
         .join(" ");
-    (Some(start), Some(cmd))
+    let exe = proc_info.exe().map(Path::to_path_buf).or(os_image);
+    (Some(start), Some(cmd), exe)
 }
 
 /// Prepare a `KillTargetSnapshot` for `port`, refusing hard-excluded processes
@@ -600,6 +612,7 @@ pub fn prepare_kill_target(
         protocol: entry.protocol,
         pid: entry.pid,
         process_name: entry.process_name.clone(),
+        exe_path: entry.exe_path.clone(),
         start_time: entry.start_time,
         cmdline: entry.cmdline.clone(),
         project_root: entry.project_root.clone(),
@@ -617,17 +630,24 @@ pub fn execute_kill_with_toctou(
     rebind_wait: Duration,
 ) -> Result<KillReport> {
     // Final hard-exclusion check right before signaling.
-    if let Some(pat) =
-        matches_hard_excluded_pattern(&snapshot.process_name, None, &snapshot.cmdline)
-    {
+    if let Some(pat) = matches_hard_excluded_pattern(
+        &snapshot.process_name,
+        snapshot.exe_path.as_deref(),
+        &snapshot.cmdline,
+    ) {
         return Err(CleanerError::Config(format!(
             "refusing to kill hard-excluded process matching '{pat}'"
         )));
     }
 
-    // TOCTOU guard: re-read start_time + cmdline immediately before signalling.
-    let (live_start, live_cmd) = read_live_process_identity(snapshot.pid);
-    verify_toctou_against_live(snapshot, live_start, live_cmd.as_deref())?;
+    // TOCTOU guard: re-read start_time + cmdline + exe_path immediately before signalling.
+    let (live_start, live_cmd, live_exe) = read_live_process_identity(snapshot.pid);
+    verify_toctou_against_live(
+        snapshot,
+        live_start,
+        live_cmd.as_deref(),
+        live_exe.as_deref(),
+    )?;
 
     // Step 1: graceful termination first.
     let _ = sys::terminate_process_graceful(snapshot.pid);
@@ -644,8 +664,8 @@ pub fn execute_kill_with_toctou(
     let mut escalated_force = false;
     if !graceful_succeeded && is_pid_running(snapshot.pid) {
         // Re-check TOCTOU once more before escalating to SIGKILL / TerminateProcess.
-        let (ls2, lc2) = read_live_process_identity(snapshot.pid);
-        verify_toctou_against_live(snapshot, ls2, lc2.as_deref())?;
+        let (ls2, lc2, le2) = read_live_process_identity(snapshot.pid);
+        verify_toctou_against_live(snapshot, ls2, lc2.as_deref(), le2.as_deref())?;
         sys::terminate_process_force(snapshot.pid).map_err(|e| {
             CleanerError::Config(format!("failed terminating PID {}: {e}", snapshot.pid))
         })?;

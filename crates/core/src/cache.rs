@@ -277,14 +277,46 @@ pub fn sweep_explicit_caches(
     Ok(report)
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn remove_dir_contents(dir: &Path) -> Result<()> {
     let ext = to_extended_path(dir);
-    for entry in fs::read_dir(&ext).map_err(|e| CleanerError::io(dir, e))? {
-        let entry = entry.map_err(|e| CleanerError::io(dir, e))?;
+    let root_meta = fs::symlink_metadata(&ext).map_err(|e| CleanerError::io(dir, e))?;
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(CleanerError::Config(format!(
+            "refusing to sweep symlink or reparse-point cache root: {}",
+            dir.display()
+        )));
+    }
+    remove_dir_contents_recursive(&ext, dir)
+}
+
+fn remove_dir_contents_recursive(ext_dir: &Path, display_root: &Path) -> Result<()> {
+    for entry in fs::read_dir(ext_dir).map_err(|e| CleanerError::io(display_root, e))? {
+        let entry = entry.map_err(|e| CleanerError::io(display_root, e))?;
         let p = entry.path();
-        let ft = entry.file_type().map_err(|e| CleanerError::io(&p, e))?;
-        if ft.is_dir() {
-            fs::remove_dir_all(&p).map_err(|e| CleanerError::io(&p, e))?;
+        let meta = fs::symlink_metadata(&p).map_err(|e| CleanerError::io(&p, e))?;
+        // Never follow or recurse through symlinks / Windows junctions.
+        if is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            remove_dir_contents_recursive(&p, &p)?;
+            // Only remove the directory once empty (ignore if a skipped symlink stayed inside).
+            let _ = fs::remove_dir(&p);
         } else {
             fs::remove_file(&p).map_err(|e| CleanerError::io(&p, e))?;
         }

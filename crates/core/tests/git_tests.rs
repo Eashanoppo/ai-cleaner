@@ -28,6 +28,34 @@ use ai_cleaner_core::git::track_push::{
 use ai_cleaner_core::git::{validate_branch_name, validate_remote_url, validate_repo_name};
 use tempfile::TempDir;
 
+struct CapturingSubscriber {
+    events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl tracing::Subscriber for CapturingSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct FieldVisitor(String);
+        impl tracing::field::Visit for FieldVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+        }
+        let mut visitor = FieldVisitor(String::new());
+        event.record(&mut visitor);
+        self.events.lock().unwrap().push(visitor.0);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
 struct MockTransport {
     responses: RefCell<VecDeque<HttpResponse>>,
 }
@@ -99,15 +127,33 @@ fn device_flow_happy_and_denied_paths_and_token_redaction() {
 
     let device = start_device_flow(&happy, "public-client-id", &scopes).unwrap();
     assert_eq!(device.user_code, "ABCD-EFGH");
-    let tok = poll_device_flow(
-        &happy,
-        "public-client-id",
-        &device,
-        &scopes,
-        5,
-        Duration::from_millis(0),
-    )
+
+    // Capture real tracing events emitted during poll_device_flow and assert zero token leakage.
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let subscriber = CapturingSubscriber {
+        events: captured.clone(),
+    };
+    let tok = tracing::subscriber::with_default(subscriber, || {
+        poll_device_flow(
+            &happy,
+            "public-client-id",
+            &device,
+            &scopes,
+            5,
+            Duration::from_millis(0),
+        )
+    })
     .unwrap();
+    let events = captured.lock().unwrap();
+    assert!(
+        !events.is_empty(),
+        "expected tracing event from poll_device_flow"
+    );
+    for ev in events.iter() {
+        assert!(!ev.contains(&fake_token), "token leaked into tracing: {ev}");
+        assert!(!contains_token_prefix(ev), "token prefix in tracing: {ev}");
+    }
+    drop(events);
 
     // Assert token NEVER leaks in Debug, Display, or redacted logs.
     let dbg = format!("{tok:?}");

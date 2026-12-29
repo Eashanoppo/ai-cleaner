@@ -278,31 +278,61 @@ fn ipv6_loopback_and_wildcard_exposure_detection() {
 
 #[test]
 fn pid_reuse_toctou_simulation_aborts_before_signalling() {
+    let expected_exe = std::env::current_exe().ok();
     let snap = KillTargetSnapshot {
         port: 5173,
         protocol: SocketProtocol::Tcp,
         pid: std::process::id(),
         process_name: "node".to_string(),
+        exe_path: expected_exe.clone(),
         start_time: 1_700_000_000,
         cmdline: "node vite dev".to_string(),
         project_root: None,
         age_secs: 2000,
     };
 
-    // Identical start_time + cmdline passes.
-    assert!(verify_toctou_against_live(&snap, Some(1_700_000_000), Some("node vite dev")).is_ok());
+    // Identical start_time + cmdline + exe_path passes.
+    assert!(verify_toctou_against_live(
+        &snap,
+        Some(1_700_000_000),
+        Some("node vite dev"),
+        expected_exe.as_deref(),
+    )
+    .is_ok());
 
     // Different start_time (PID reused!) -> aborts with exact message.
-    let err_start =
-        verify_toctou_against_live(&snap, Some(1_700_000_999), Some("node vite dev")).unwrap_err();
+    let err_start = verify_toctou_against_live(
+        &snap,
+        Some(1_700_000_999),
+        Some("node vite dev"),
+        expected_exe.as_deref(),
+    )
+    .unwrap_err();
     assert!(err_start
         .to_string()
         .contains("process changed since confirmation"));
 
     // Different cmdline -> aborts with exact message.
-    let err_cmd = verify_toctou_against_live(&snap, Some(1_700_000_000), Some("python server.py"))
-        .unwrap_err();
+    let err_cmd = verify_toctou_against_live(
+        &snap,
+        Some(1_700_000_000),
+        Some("python server.py"),
+        expected_exe.as_deref(),
+    )
+    .unwrap_err();
     assert!(err_cmd
+        .to_string()
+        .contains("process changed since confirmation"));
+
+    // Different executable path -> aborts with exact message.
+    let err_exe = verify_toctou_against_live(
+        &snap,
+        Some(1_700_000_000),
+        Some("node vite dev"),
+        Some(std::path::Path::new("/usr/bin/other-binary")),
+    )
+    .unwrap_err();
+    assert!(err_exe
         .to_string()
         .contains("process changed since confirmation"));
 
@@ -329,4 +359,65 @@ fn proxy_owner_classification_reports_forwarder_never_killable() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn all_hard_excluded_agents_and_lsps_match_exe_and_cmdline() {
+    let required = [
+        "claude",
+        "cursor",
+        "cursor-agent",
+        "opencode",
+        "antigravity",
+        "mcp",
+        "tsserver",
+        "rust-analyzer",
+        "pylance",
+    ];
+    for name in required {
+        // Match via full executable path even when process_name and cmdline look generic.
+        let fake_exe = std::path::PathBuf::from(format!("/opt/tools/{name}/bin/worker"));
+        let by_exe = check_hard_exclusion(
+            4242,
+            Some(9999),
+            "worker",
+            Some(&fake_exe),
+            "worker --serve",
+            None,
+            &HashSet::new(),
+            None,
+            None,
+        );
+        assert!(
+            by_exe.is_some(),
+            "expected hard exclusion via exe_path for '{name}'"
+        );
+
+        // Match via cmdline even when process_name and exe_path look generic.
+        let by_cmd = check_hard_exclusion(
+            4242,
+            Some(9999),
+            "node",
+            Some(std::path::Path::new("/usr/bin/node")),
+            &format!("node /app/node_modules/{name}/server.js"),
+            None,
+            &HashSet::new(),
+            None,
+            None,
+        );
+        assert!(
+            by_cmd.is_some(),
+            "expected hard exclusion via cmdline for '{name}'"
+        );
+    }
+}
+
+#[test]
+fn non_listening_process_is_excluded() {
+    // Current test process holds NO listening socket; verify it is never surfaced.
+    let self_pid = std::process::id();
+    let rep = inspect_ports(&[]);
+    assert!(!rep.dev_servers.iter().any(|e| e.pid == self_pid));
+    assert!(!rep.other_listeners.iter().any(|e| e.pid == self_pid));
+    assert!(!rep.proxy_forwarded.iter().any(|e| e.pid == self_pid));
 }

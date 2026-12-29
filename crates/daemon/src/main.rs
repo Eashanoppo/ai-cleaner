@@ -1147,6 +1147,7 @@ fn handle_kill_port(
         protocol: SocketProtocol::Tcp,
         pid: expected_pid,
         process_name: String::new(),
+        exe_path: None,
         project_root: None,
         start_time,
         age_secs: 0,

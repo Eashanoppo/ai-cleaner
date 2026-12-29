@@ -264,15 +264,13 @@ pub fn apply_include_if(plan: &IncludeIfPlan) -> Result<IncludeIfApplyResult> {
     if let Some(parent) = plan.profile_path.parent() {
         fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
     }
-    fs::write(&plan.profile_path, plan.profile_content.as_bytes())
-        .map_err(|e| CleanerError::io(&plan.profile_path, e))?;
+    atomic_write_durable(&plan.profile_path, plan.profile_content.as_bytes())?;
 
     if !plan.already_configured {
         if let Some(parent) = plan.gitconfig_path.parent() {
             fs::create_dir_all(parent).map_err(|e| CleanerError::io(parent, e))?;
         }
-        fs::write(&plan.gitconfig_path, plan.updated_gitconfig.as_bytes())
-            .map_err(|e| CleanerError::io(&plan.gitconfig_path, e))?;
+        atomic_write_durable(&plan.gitconfig_path, plan.updated_gitconfig.as_bytes())?;
     }
 
     Ok(IncludeIfApplyResult {
@@ -280,6 +278,24 @@ pub fn apply_include_if(plan: &IncludeIfPlan) -> Result<IncludeIfApplyResult> {
         backup_path,
         profile_path: plan.profile_path.clone(),
         applied: !plan.already_configured,
+    })
+}
+
+fn atomic_write_durable(target: &Path, bytes: &[u8]) -> Result<()> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
+    {
+        let mut f = fs::File::create(&tmp_path).map_err(|e| CleanerError::io(&tmp_path, e))?;
+        f.write_all(bytes)
+            .map_err(|e| CleanerError::io(&tmp_path, e))?;
+        f.sync_all().map_err(|e| CleanerError::io(&tmp_path, e))?;
+    }
+    crate::sys::rename_durable(&tmp_path, target).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        CleanerError::io(target, e)
     })
 }
 

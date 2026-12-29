@@ -180,17 +180,18 @@ pub fn evaluate_prune_candidates(project_root: &Path) -> Vec<PruneCandidateDecis
 
     let mut names: Vec<(String, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if !ft.is_dir() {
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
         if name == ".git" || name == ".ai-cleaner" {
             continue;
         }
-        names.push((name, strip_extended_prefix(&entry.path())));
+        names.push((name, strip_extended_prefix(&p)));
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -437,7 +438,15 @@ pub fn prune_project(
     let mut journal = WriteAheadJournal::open(store.journal_path())?;
 
     for rec in &q_records {
-        let src = canon_proj.join(&rec.original_rel_path);
+        let src = ensure_safe_rel_under_root(&canon_proj, &rec.original_rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(to_extended_path(&src)) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(CleanerError::Config(format!(
+                    "refusing to quarantine symlink or reparse point: {}",
+                    src.display()
+                )));
+            }
+        }
         let op_id = Uuid::new_v4().to_string();
 
         journal.enqueue(JournalEntry::with_batch(
@@ -532,7 +541,15 @@ pub fn wake_project(project_root: &Path, store_base: &Path, db: &IndexDb) -> Res
 
     // Fast path: rename back any quarantined directories that still exist.
     for q in &manifest.quarantined_dirs {
-        let dest = canon_proj.join(&q.original_rel_path);
+        let dest = ensure_safe_rel_under_root(&canon_proj, &q.original_rel_path)?;
+        if let Ok(meta) = fs::symlink_metadata(to_extended_path(&dest)) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(CleanerError::Config(format!(
+                    "refusing to restore over symlink or reparse point: {}",
+                    dest.display()
+                )));
+            }
+        }
         if to_extended_path(&q.quarantine_path).exists() && !to_extended_path(&dest).exists() {
             fs::rename(
                 to_extended_path(&q.quarantine_path),
@@ -558,7 +575,7 @@ pub fn wake_project(project_root: &Path, store_base: &Path, db: &IndexDb) -> Res
             if !belongs {
                 continue;
             }
-            let target = canon_proj.join(&entry.rel_path);
+            let target = ensure_safe_rel_under_root(&canon_proj, &entry.rel_path)?;
             if let Ok(blob_path) = store.blob_path(&entry.blake3) {
                 if blob_path.exists()
                     && verify_file_blake3(&blob_path, &entry.blake3).is_ok()
@@ -769,6 +786,65 @@ fn is_referenced_by_ci_or_docker(ci_text: &str, dir_name: &str) -> bool {
         || lower_text.contains(&format!(" {lower_name}/"))
         || lower_text.contains(&format!(" {lower_name} "))
         || lower_text.contains(&format!("./{lower_name}"))
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reject absolute paths, drive prefixes, `..` traversal, `.`, and any existing
+/// symlink/reparse point along the resolved relative path under `project_root`.
+pub fn ensure_safe_rel_under_root(project_root: &Path, rel_str: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let rel = Path::new(rel_str);
+    if rel_str.is_empty() || rel.is_absolute() {
+        return Err(CleanerError::Config(format!(
+            "rejected invalid relative path '{rel_str}': must be non-empty and relative"
+        )));
+    }
+    let mut cur = strip_extended_prefix(project_root);
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                saw_normal = true;
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(to_extended_path(&cur)) {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(CleanerError::Config(format!(
+                            "rejected symlink/reparse escape in path '{rel_str}' at {}",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(CleanerError::Config(format!(
+                    "rejected path traversal or root component in '{rel_str}'"
+                )));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(CleanerError::Config(format!(
+            "rejected empty relative path '{rel_str}'"
+        )));
+    }
+    Ok(cur)
 }
 
 fn file_mode(meta: &fs::Metadata) -> u32 {

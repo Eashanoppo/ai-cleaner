@@ -330,3 +330,129 @@ fn env_setup_is_idempotent_and_revert_restores_exact_original_bytes() {
     assert_eq!(fs::read_to_string(&profile).unwrap(), original_bytes);
     assert_eq!(fs::read_to_string(&agent_cfg).unwrap(), original_agent);
 }
+
+#[test]
+fn cache_sweep_never_follows_symlink_outside_cache_root() {
+    let dir = TempDir::new().unwrap();
+    let cache_dir = dir.path().join("cache-root");
+    let external_dir = dir.path().join("innocent-external");
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&external_dir).unwrap();
+    let innocent_file = external_dir.join("do-not-delete.txt");
+    fs::write(&innocent_file, b"precious external data").unwrap();
+    fs::write(cache_dir.join("normal-cache.bin"), b"disposable").unwrap();
+
+    let link_path = cache_dir.join("escaped-link");
+    let linked = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external_dir, &link_path)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&external_dir, &link_path)
+        }
+    };
+    if let Err(err) = linked {
+        println!(
+            "SKIPPED: cache_sweep_never_follows_symlink_outside_cache_root (cannot create dir symlink in this environment: {err})"
+        );
+        return;
+    }
+
+    let items = vec![("npm".to_string(), cache_dir.clone(), None)];
+    let rep = sweep_explicit_caches(&items, Some("npm"), true, &|_| true).unwrap();
+    assert!(rep.categories[0].swept);
+    // Normal cache entry removed, external dir and its file completely untouched.
+    assert!(!cache_dir.join("normal-cache.bin").exists());
+    assert!(innocent_file.is_file());
+    assert_eq!(fs::read(&innocent_file).unwrap(), b"precious external data");
+}
+
+#[test]
+fn prune_and_wake_reject_traversal_and_symlink_escape() {
+    use ai_cleaner_core::prune::{ensure_safe_rel_under_root, QuarantinedDirRecord};
+
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("proj");
+    let external = dir.path().join("outside");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    let sentinel = external.join("keep.txt");
+    fs::write(&sentinel, b"untouched").unwrap();
+
+    // 1. Path traversal (`..`), `.`, empty, and absolute paths are rejected.
+    for bad in ["../outside", "node_modules/../../outside", ".", ""] {
+        assert!(
+            ensure_safe_rel_under_root(&proj, bad).is_err(),
+            "expected rejection for '{bad}'"
+        );
+    }
+    let abs_str = external.display().to_string();
+    assert!(ensure_safe_rel_under_root(&proj, &abs_str).is_err());
+
+    // 2. Wake with a crafted manifest containing `../outside` MUST fail without touching target.
+    let manifest_dir = proj.join(".ai-cleaner");
+    fs::create_dir_all(&manifest_dir).unwrap();
+    let crafted = PruneManifest {
+        manifest_id: "crafted-traversal".to_string(),
+        project_root: proj.clone(),
+        project_id: 1,
+        store_root: dir.path().join("store"),
+        device_hex: "0000".to_string(),
+        created_at: 1,
+        expires_at: 2,
+        quarantined_dirs: vec![QuarantinedDirRecord {
+            name: "escape".to_string(),
+            original_rel_path: "../outside".to_string(),
+            quarantine_path: dir.path().join("fake-q"),
+            allocated_bytes: 0,
+            is_empty_cache: false,
+        }],
+        entries: Vec::new(),
+        has_npm_lockfile: false,
+        has_uv_lockfile: false,
+    };
+    fs::write(
+        manifest_dir.join("prune-manifest.json"),
+        serde_json::to_string_pretty(&crafted).unwrap(),
+    )
+    .unwrap();
+    let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+    let err = wake_project(&proj, &dir.path().join("store"), &db).unwrap_err();
+    assert!(
+        err.to_string().contains("rejected"),
+        "expected traversal rejection error, got: {err}"
+    );
+    assert!(sentinel.is_file());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+
+    // 3. Symlink named like a Class A dir (`__pycache__`) inside project is never surfaced.
+    let link_path = proj.join("__pycache__");
+    let linked = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&external, &link_path)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&external, &link_path)
+        }
+    };
+    match linked {
+        Ok(()) => {
+            let cands = evaluate_prune_candidates(&proj);
+            assert!(
+                !cands.iter().any(|c| c.name == "__pycache__"),
+                "symlink __pycache__ must never be evaluated as prunable"
+            );
+            assert!(ensure_safe_rel_under_root(&proj, "__pycache__").is_err());
+            assert!(sentinel.is_file());
+        }
+        Err(err) => {
+            println!(
+                "SKIPPED: symlink sub-check in prune_and_wake_reject_traversal_and_symlink_escape (cannot create dir symlink in this environment: {err})"
+            );
+        }
+    }
+}
