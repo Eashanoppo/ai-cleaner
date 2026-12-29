@@ -922,10 +922,6 @@ mod imp {
         Some(strip_extended_prefix(&parent_path).join(child_name))
     }
 
-    pub fn try_reflink_file(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
-        Ok(false)
-    }
-
     /// Enumerate live TCP LISTEN and UDP bound sockets via `GetExtendedTcpTable`
     /// (`TCP_TABLE_OWNER_PID_LISTENER`) and `GetExtendedUdpTable` (`UDP_TABLE_OWNER_PID`)
     /// across both IPv4 (`AF_INET`) and IPv6 (`AF_INET6`).
@@ -1361,9 +1357,14 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     fn decode_unix_fs(st: &libc::statfs, _path: &Path) -> (String, Option<u64>) {
-        // SAFETY: `st.f_fstypename` is a NUL-terminated `[c_char; 16]` on macOS.
-        let cstr = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
-        (cstr.to_string_lossy().to_string(), None)
+        // Safe NUL-terminated extraction without raw pointer dereference.
+        let bytes: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        (String::from_utf8_lossy(&bytes).to_string(), None)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1445,7 +1446,36 @@ mod imp {
         pids.into_iter().collect()
     }
 
-    pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    /// Copy-on-write reflink clone using platform FFI:
+    /// - macOS APFS: `clonefile(2)`
+    /// - Linux btrfs / XFS: `ioctl(dst_fd, FICLONE, src_fd)` (`0x4004_9409`)
+    ///
+    /// Preserves the real OS `io::Error` (`ENOTSUP` / `EOPNOTSUPP` vs `EXDEV`).
+    pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            extern "C" {
+                fn clonefile(
+                    src: *const libc::c_char,
+                    dst: *const libc::c_char,
+                    flags: u32,
+                ) -> libc::c_int;
+            }
+            let c_src = CString::new(src.as_os_str().as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            let c_dst = CString::new(dst.as_os_str().as_bytes())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            // SAFETY: `c_src` and `c_dst` are valid NUL-terminated OS byte strings
+            // that outlive the `clonefile(2)` call; `flags = 0` performs a standard clone.
+            let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                let _ = std::fs::remove_file(dst);
+                Err(err)
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
@@ -1456,19 +1486,33 @@ mod imp {
                 .write(true)
                 .create_new(true)
                 .open(dst)?;
-            // SAFETY: `dst_file` and `src_file` are valid open file descriptors; `FICLONE` takes `src_fd` as an `int`.
+            // SAFETY: `dst_file` and `src_file` are valid open file descriptors;
+            // `FICLONE` takes `src_fd` as an `int` and clones extents into `dst_file`.
             let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
             if rc == 0 {
-                return Ok(true);
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                drop(dst_file);
+                let _ = std::fs::remove_file(dst);
+                Err(err)
             }
-            drop(dst_file);
-            let _ = std::fs::remove_file(dst);
-            return Ok(false);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (src, dst);
-            Ok(false)
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "reflink not supported on this Unix platform",
+            ))
+        }
+    }
+
+    pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+        match reflink_file(src, dst) {
+            Ok(()) => Ok(true),
+            Err(e) if super::is_reflink_unsupported_error(&e) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -1644,7 +1688,13 @@ mod imp {
     }
 
     pub fn terminate_process_graceful(pid: u32) -> std::io::Result<()> {
-        // SAFETY: `libc::kill` sends `SIGTERM` to target `pid`.
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to signal invalid PID 0 or out-of-range PID",
+            ));
+        }
+        // SAFETY: `pid` is validated in `1..=i32::MAX`; `libc::kill` sends `SIGTERM` to that single PID.
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         if rc == 0 {
             Ok(())
@@ -1654,7 +1704,13 @@ mod imp {
     }
 
     pub fn terminate_process_force(pid: u32) -> std::io::Result<()> {
-        // SAFETY: `libc::kill` sends `SIGKILL` to target `pid`.
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to signal invalid PID 0 or out-of-range PID",
+            ));
+        }
+        // SAFETY: `pid` is validated in `1..=i32::MAX`; `libc::kill` sends `SIGKILL` to that single PID.
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         if rc == 0 {
             Ok(())
@@ -1730,10 +1786,73 @@ pub fn find_open_handles_in_dir(dir: &Path) -> Vec<u32> {
     imp::find_open_handles_in_dir(dir)
 }
 
-/// Attempt OS copy-on-write reflink (`FICLONE` on Linux). Returns `Ok(true)` if
-/// reflinked, `Ok(false)` when unsupported so caller falls back to hard link or copy.
+/// Returns `true` when `err` indicates the filesystem or OS does not support CoW reflinks
+/// (`ENOTSUP` / `EOPNOTSUPP` on Unix, or `ErrorKind::Unsupported`).
+pub fn is_reflink_unsupported_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.kind() == std::io::ErrorKind::Unsupported
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::Unsupported
+    }
+}
+
+/// Returns `true` when `err` indicates a cross-volume / cross-device operation (`EXDEV` / win32 17).
+pub fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Create a copy-on-write clone of `src` at `dst` using platform FFI:
+/// - macOS APFS: `clonefile(2)`
+/// - Linux btrfs / XFS: `ioctl(dst_fd, FICLONE, src_fd)`
+///
+/// Preserves the real OS error (`ENOTSUP`/`EOPNOTSUPP` vs `EXDEV`).
+pub fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        imp::reflink_file(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "reflink not supported on this OS",
+        ))
+    }
+}
+
+/// Attempt OS copy-on-write reflink (`clonefile` on macOS APFS, `FICLONE` on Linux btrfs/XFS).
+/// Returns `Ok(true)` if reflinked, `Ok(false)` on `ENOTSUP`/`EOPNOTSUPP`/unsupported OS,
+/// and `Err(e)` on `EXDEV` or other real I/O errors.
 pub fn try_reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
-    imp::try_reflink_file(src, dst)
+    #[cfg(unix)]
+    {
+        imp::try_reflink_file(src, dst)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+        Ok(false)
+    }
 }
 
 /// Enumerate live OS listening sockets mapped to owning PIDs.

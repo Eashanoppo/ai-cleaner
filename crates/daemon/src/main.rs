@@ -6,7 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod watcher;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -44,8 +45,6 @@ use tracing::{error, info, warn};
 
 /// Interval between lock heartbeat updates (well under the 60s stale window).
 const HEARTBEAT_INTERVAL_SECS: u64 = 15;
-/// Interval between depth-1 project root watcher sweeps.
-const WATCH_INTERVAL_SECS: u64 = 30;
 /// Interval between Day-14 digest / Day-30 auto-prune checks.
 const SCHEDULER_INTERVAL_SECS: u64 = 300;
 /// Seconds per day (physical time unit).
@@ -92,7 +91,6 @@ struct DaemonState {
     active_job: Mutex<Option<String>>,
     paused_on_battery: AtomicBool,
     watched_roots: Mutex<Vec<PathBuf>>,
-    root_snapshots: Mutex<BTreeMap<PathBuf, u64>>,
     events: Mutex<Vec<DaemonEventDto>>,
 }
 
@@ -102,7 +100,6 @@ impl DaemonState {
             active_job: Mutex::new(None),
             paused_on_battery: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
-            root_snapshots: Mutex::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
         }
     }
@@ -271,23 +268,55 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
         }
     });
 
-    // Thread 2: depth-1 project root watcher + battery monitor.
+    // Thread 2: unelevated `notify`-based project root watcher + battery monitor + drift check.
     let w_shutdown = Arc::clone(&shutdown);
     let w_state = Arc::clone(&state);
     let w_config = Arc::clone(&config);
+    let w_db = Arc::clone(&db);
+    let w_store_base = store_base.clone();
+    let w_excluded = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_base.clone(),
+    ];
     let watcher_handle = thread::spawn(move || {
+        let initial = w_state
+            .watched_roots
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut watcher = match watcher::ProjectWatcher::start(
+            initial,
+            Duration::from_millis(watcher::DEFAULT_DEBOUNCE_MS),
+        ) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                warn!("failed to start notify watcher: {err}");
+                None
+            }
+        };
+
         while !w_shutdown.load(Ordering::Relaxed) {
             let on_battery = is_on_battery();
-            w_state.paused_on_battery.store(
-                w_config.scan.pause_on_battery && on_battery,
-                Ordering::Relaxed,
-            );
+            let paused = w_config.scan.pause_on_battery && on_battery;
+            w_state.paused_on_battery.store(paused, Ordering::Relaxed);
 
-            if !w_state.paused_on_battery.load(Ordering::Relaxed) {
-                watch_project_roots_depth1(&w_state);
+            if let Some(ref mut w) = watcher {
+                if let Ok(roots) = w_state.watched_roots.lock() {
+                    w.sync_roots(&roots);
+                }
+                let ctx = watcher::PollContext {
+                    paused_on_battery: paused,
+                    db: &w_db,
+                    config: &w_config,
+                    store_base: &w_store_base,
+                    excluded_roots: &w_excluded,
+                    check_drift: true,
+                };
+                w.poll_and_process(&ctx, |kind, msg| w_state.push_event(kind, msg));
             }
 
-            if sleep_interruptible(&w_shutdown, WATCH_INTERVAL_SECS) {
+            if sleep_interruptible(&w_shutdown, 1) {
                 return;
             }
         }
@@ -378,42 +407,6 @@ fn sleep_interruptible(shutdown: &AtomicBool, secs: u64) -> bool {
         thread::sleep(Duration::from_millis(100));
     }
     false
-}
-
-/// Watch project roots strictly at **depth 1** to avoid exhausting OS watch limits.
-fn watch_project_roots_depth1(state: &DaemonState) {
-    let roots = state
-        .watched_roots
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let mut snapshots = match state.root_snapshots.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    for root in roots {
-        let mut newest = 0u64;
-        if let Ok(rd) = fs::read_dir(&root) {
-            for entry in rd.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if let Ok(mod_t) = meta.modified() {
-                        if let Ok(dur) = mod_t.duration_since(UNIX_EPOCH) {
-                            newest = newest.max(dur.as_secs());
-                        }
-                    }
-                }
-            }
-        }
-        let prev = snapshots.insert(root.clone(), newest);
-        if let Some(p) = prev {
-            if newest > p {
-                state.push_event(
-                    "root_changed",
-                    format!("depth-1 change detected in {}", root.display()),
-                );
-            }
-        }
-    }
 }
 
 fn run_scheduled_checks(

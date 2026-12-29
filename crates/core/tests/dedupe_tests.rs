@@ -645,3 +645,124 @@ fn test_deduped_node_modules_survives_real_npm_ci() {
     assert_eq!(ver_b_after.ok_count, ver_b_after.links_checked);
     assert_eq!(ver_b_after.drifted_count, 0);
 }
+
+/// CoW reflink isolation test.
+///
+/// Exercised on real btrfs / XFS in the GitHub Actions `filesystem-matrix-linux` job.
+/// On non-CoW filesystems (e.g. NTFS / ext4), prints an explicit `SKIPPED:` line
+/// and returns cleanly.
+#[test]
+fn cow_reflink_isolation_preserves_cas_blob() {
+    use ai_cleaner_core::config::LinkStrategy;
+    use ai_cleaner_core::dedupe::EffectiveLinkStrategy;
+
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("cow-proj");
+    create_npm_fixture(&proj);
+
+    let fs_info = fs_identity::inspect_path(&proj).unwrap();
+    if !fs_info.supports_reflinks {
+        println!(
+            "SKIPPED: reflink test — {} is not CoW-capable",
+            fs_info.fs_kind
+        );
+        return;
+    }
+
+    let mut cfg = Config::default();
+    cfg.links.strategy = LinkStrategy::Reflink;
+    let mut db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+    let store_base = dir.path().join("store");
+    let cancel = AtomicBool::new(false);
+
+    let rep = match run_dedupe_project(
+        &proj,
+        &store_base,
+        &[],
+        &cfg,
+        &mut db,
+        true,
+        true,
+        &cancel,
+        |_| {},
+    ) {
+        Ok(r) => r,
+        Err(CleanerError::Io { source, .. })
+            if ai_cleaner_core::sys::is_reflink_unsupported_error(&source) =>
+        {
+            println!(
+                "SKIPPED: reflink test — {} does not support FICLONE/clonefile ({source})",
+                fs_info.fs_kind
+            );
+            return;
+        }
+        Err(e) => panic!("reflink dedupe failed unexpectedly: {e}"),
+    };
+
+    assert!(rep.applied);
+    assert!(matches!(
+        rep.strategy,
+        EffectiveLinkStrategy::Reflink | EffectiveLinkStrategy::Clonefile
+    ));
+
+    let target = proj.join("node_modules/pkg-a/shared.js");
+    let (blob_digest, _) = hash_file_blake3(&target).unwrap();
+    let store = ContentStore::resolve_same_filesystem(&store_base, &fs_info).unwrap();
+    let blob_path = store.blob_path(&blob_digest).unwrap();
+    assert!(blob_path.is_file());
+
+    // Modify the project file in place; CoW MUST keep the CAS blob digest unchanged.
+    fs::write(&target, b"MODIFIED IN PROJECT COPY").unwrap();
+    let (blob_after, _) = hash_file_blake3(&blob_path).unwrap();
+    assert_eq!(
+        blob_after, blob_digest,
+        "CoW reflink violation: modifying project file altered CAS blob!"
+    );
+}
+
+#[test]
+fn auto_strategy_falls_back_to_hardlink_on_non_cow_fs() {
+    use ai_cleaner_core::config::LinkStrategy;
+    use ai_cleaner_core::dedupe::EffectiveLinkStrategy;
+
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("auto-proj");
+    create_npm_fixture(&proj);
+
+    let fs_info = fs_identity::inspect_path(&proj).unwrap();
+    let mut cfg = Config::default();
+    cfg.links.strategy = LinkStrategy::Auto;
+    let mut db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+    let store_base = dir.path().join("store");
+    let cancel = AtomicBool::new(false);
+
+    let rep = run_dedupe_project(
+        &proj,
+        &store_base,
+        &[],
+        &cfg,
+        &mut db,
+        true,
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(rep.applied);
+
+    if !fs_info.supports_reflinks {
+        assert_eq!(
+            rep.strategy,
+            EffectiveLinkStrategy::Hardlink,
+            "LinkStrategy::Auto on non-CoW FS ({}) must fall back to hardlink",
+            fs_info.fs_kind
+        );
+    } else {
+        assert!(matches!(
+            rep.strategy,
+            EffectiveLinkStrategy::Reflink
+                | EffectiveLinkStrategy::Clonefile
+                | EffectiveLinkStrategy::Hardlink
+        ));
+    }
+}

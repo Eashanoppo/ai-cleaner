@@ -407,6 +407,7 @@ where
     // Prepare store layout and probe link capability right before mutating.
     store.ensure_layout()?;
     let strategy = choose_link_strategy(config, store.blobs_dir(), &nm_dir, &proj_fs)?;
+    let mut actual_strategy = strategy;
     let shard_threshold = shard_threshold_for_fs(&proj_fs.fs_kind);
 
     let started_at = unix_now_secs();
@@ -491,9 +492,16 @@ where
                 fs::hard_link(to_extended_path(&shard.path), &tmp_link)
             }
             EffectiveLinkStrategy::Reflink | EffectiveLinkStrategy::Clonefile => {
-                match sys::try_reflink_file(&shard.path, &tmp_link) {
-                    Ok(true) => Ok(()),
-                    Ok(false) => fs::hard_link(to_extended_path(&shard.path), &tmp_link),
+                match sys::reflink_file(&shard.path, &tmp_link) {
+                    Ok(()) => Ok(()),
+                    Err(e) if sys::is_cross_device_error(&e) => Err(e),
+                    Err(e)
+                        if config.links.strategy == LinkStrategy::Auto
+                            && sys::is_reflink_unsupported_error(&e) =>
+                    {
+                        actual_strategy = EffectiveLinkStrategy::Hardlink;
+                        fs::hard_link(to_extended_path(&shard.path), &tmp_link)
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -612,7 +620,7 @@ where
     }
     let after_combined_unique = after_combined_acc.totals().unique_inode_bytes;
 
-    let reclaimed_allocated_bytes = if strategy.saves_space() {
+    let reclaimed_allocated_bytes = if actual_strategy.saves_space() {
         before_combined_unique.saturating_sub(after_combined_unique)
     } else {
         0
@@ -622,6 +630,7 @@ where
         "files_linked": files_linked,
         "blobs_stored": blobs_stored,
         "shards_created": shards_created,
+        "strategy": actual_strategy,
         "reclaimed_allocated_bytes": reclaimed_allocated_bytes,
         "cancelled": cancelled,
     })
@@ -643,7 +652,7 @@ where
         undo_token: Some(plan.batch_id.clone()),
         project_root: canon_proj,
         store_root: store.root().to_path_buf(),
-        strategy,
+        strategy: actual_strategy,
         already_store_backed_reason: None,
         requires_yes_confirmation,
         apply_run_number,
