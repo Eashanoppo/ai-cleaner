@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive_ext: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive_ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-13
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure Rust target installed
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build release binaries (--locked)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Windows archive (.zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $stage = "stage-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\ai-cleaner.exe" "$stage\"
+          Copy-Item "target\${{ matrix.target }}\release\ai-cleaner-daemon.exe" "$stage\"
+          Copy-Item "LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "README.md" "$stage\"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $archive = "dist\ai-cleaner-$tag-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $archive -Force
+
+      - name: Package Unix archive (.tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_name }}"
+          STAGE="stage-${{ matrix.target }}"
+          mkdir -p "$STAGE" dist
+          cp "target/${{ matrix.target }}/release/ai-cleaner" "$STAGE/"
+          cp "target/${{ matrix.target }}/release/ai-cleaner-daemon" "$STAGE/"
+          cp LICENSE LICENSE-APACHE LICENSE-MIT README.md "$STAGE/"
+          tar -C "$STAGE" -czf "dist/ai-cleaner-${TAG}-${{ matrix.target }}.tar.gz" .
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: SBOM, Checksums, Provenance & Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --manifest-path crates/cli/Cargo.toml --format json --locked
+          cp crates/cli/bom.json dist/ai-cleaner.cdx.json
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum *.zip *.tar.gz ai-cleaner.cdx.json > SHA256SUMS.txt
+
+      - name: Optional minisign signature
+        if: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y minisign
+          printf "%s\n" "$MINISIGN_KEY" > /tmp/minisign.key
+          minisign -Sm dist/SHA256SUMS.txt -s /tmp/minisign.key
+          rm -f /tmp/minisign.key
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.tar.gz
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          prerelease: ${{ contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+          generate_release_notes: true

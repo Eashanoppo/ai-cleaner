@@ -135,11 +135,19 @@ jobs:
         run: |
           if grep -rn "messy-cleaner\|messy_cleaner\|MessyCleaner\|Messy Cleaner" \
                --exclude-dir=.git --exclude-dir=target --exclude-dir=node_modules \
-               --exclude=ci.yml --exclude=new_rules.md .; then
+               --exclude=ci.yml .; then
             echo "ERROR: retired name found; the product is ai-cleaner"
             exit 1
           fi
           echo "naming consistent"
+      - name: README must not contain TODO/FIXME/XXX markers
+        shell: bash
+        run: |
+          if grep -nE "TODO|FIXME|XXX" README.md; then
+            echo "ERROR: unresolved TODO/FIXME/XXX marker in README.md"
+            exit 1
+          fi
+          echo "README clean"
       - name: Desktop GUI must not live in the open-source repository
         shell: bash
         run: |
