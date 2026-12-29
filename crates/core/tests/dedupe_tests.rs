@@ -408,3 +408,240 @@ fn crash_injection_100_iterations_preserves_byte_identical_tree() {
         );
     }
 }
+
+#[test]
+fn test_deduped_node_modules_survives_real_npm_ci() {
+    let dir = TempDir::new().unwrap();
+    let proj_a = dir.path().join("project-a");
+    let proj_b = dir.path().join("project-b");
+    create_npm_fixture(&proj_a);
+    create_npm_fixture(&proj_b);
+
+    let cfg = Config::default();
+    let mut db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+    let store_base = dir.path().join("store");
+    let cancel = AtomicBool::new(false);
+
+    // 2. Run real dedupe --apply on both projects so identical files hard-link into CAS.
+    let rep_a = run_dedupe_project(
+        &proj_a,
+        &store_base,
+        &[],
+        &cfg,
+        &mut db,
+        true,
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(rep_a.applied);
+
+    let rep_b = run_dedupe_project(
+        &proj_b,
+        &store_base,
+        &[],
+        &cfg,
+        &mut db,
+        true,
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(rep_b.applied);
+
+    // 3. Assert via file_id / inode that both projects reference the SAME file identity.
+    for rel in [
+        "pkg-a/shared.js",
+        "pkg-b/shared.js",
+        "pkg-a/index.js",
+        "pkg-b/index.js",
+    ] {
+        let id_a = InodeKey::from_path(&proj_a.join("node_modules").join(rel)).unwrap();
+        let id_b = InodeKey::from_path(&proj_b.join("node_modules").join(rel)).unwrap();
+        assert_eq!(id_a, id_b, "expected shared CAS inode for {rel}");
+    }
+
+    // 4. Record the file_id / inode of every regular file in Project B's node_modules.
+    let nm_b = proj_b.join("node_modules");
+    let mut recorded_b_inodes: BTreeMap<String, InodeKey> = BTreeMap::new();
+    for entry in WalkDir::new(&nm_b)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.is_file() {
+                let rel = p
+                    .strip_prefix(&nm_b)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                recorded_b_inodes.insert(rel, InodeKey::from_path(p).unwrap());
+            }
+        }
+    }
+    assert!(!recorded_b_inodes.is_empty());
+
+    // 5-6. Delete Project A's node_modules and recreate it with fresh files; zero EPERM/PermissionDenied.
+    let nm_a = proj_a.join("node_modules");
+    if let Err(err) = fs::remove_dir_all(&nm_a) {
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "EPERM / PermissionDenied deleting deduped node_modules: {err}"
+        );
+        panic!("failed deleting Project A node_modules: {err}");
+    }
+    assert!(!nm_a.exists());
+    create_npm_fixture(&proj_a);
+    assert!(nm_a.join("pkg-a/shared.js").is_file());
+
+    // 7. Assert every file in Project B's node_modules STILL retains the exact same file_id / inode.
+    for (rel, expected_inode) in &recorded_b_inodes {
+        let current = InodeKey::from_path(&nm_b.join(rel))
+            .unwrap_or_else(|| panic!("missing Project B file {rel} after Project A deletion"));
+        assert_eq!(
+            &current, expected_inode,
+            "Project B inode changed for {rel} after deleting Project A node_modules"
+        );
+    }
+
+    // 8. Run verify on Project B and assert every CAS blob and link passes cleanly.
+    let proj_b_str = proj_b.to_string_lossy().to_string();
+    let ver_b =
+        verify_and_repair_links(&db, &store_base, Some(proj_b_str.as_str()), false).unwrap();
+    assert!(ver_b.links_checked >= 4);
+    assert_eq!(ver_b.ok_count, ver_b.links_checked);
+    assert_eq!(ver_b.drifted_count, 0);
+    assert_eq!(ver_b.missing_count, 0);
+    assert_eq!(ver_b.unrepairable_count, 0);
+
+    // 9. Run genuine offline `npm ci` if `npm` is on PATH; otherwise print explicit SKIPPED line.
+    let npm_cmd = if cfg!(target_os = "windows") {
+        "npm.cmd"
+    } else {
+        "npm"
+    };
+    let npm_available = Command::new(npm_cmd)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !npm_available {
+        println!("SKIPPED: real npm ci — npm not on PATH");
+        return;
+    }
+
+    // Build a real local tarball package and lockfile completely offline.
+    let local_pkg = dir.path().join("local-dep");
+    let tarballs = dir.path().join("tarballs");
+    let npm_cache = dir.path().join("npm-cache");
+    fs::create_dir_all(&local_pkg).unwrap();
+    fs::create_dir_all(&tarballs).unwrap();
+    fs::create_dir_all(&npm_cache).unwrap();
+
+    fs::write(
+        local_pkg.join("package.json"),
+        r#"{"name":"local-dep","version":"1.0.0","main":"index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        local_pkg.join("index.js"),
+        format!("module.exports = '{}';\n", "x".repeat(4096)),
+    )
+    .unwrap();
+
+    let pack_out = Command::new(npm_cmd)
+        .args(["pack", "--pack-destination"])
+        .arg(&tarballs)
+        .current_dir(&local_pkg)
+        .output()
+        .unwrap();
+    assert!(
+        pack_out.status.success(),
+        "npm pack failed: {}",
+        String::from_utf8_lossy(&pack_out.stderr)
+    );
+    let tgz_path = fs::read_dir(&tarballs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("tgz"))
+        .expect("tarball produced by npm pack");
+
+    let real_npm_proj = dir.path().join("real-npm-a");
+    fs::create_dir_all(&real_npm_proj).unwrap();
+    let tgz_dep = format!("file:{}", tgz_path.to_string_lossy().replace('\\', "/"));
+    fs::write(
+        real_npm_proj.join("package.json"),
+        serde_json::json!({
+            "name": "real-npm-a",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-dep": tgz_dep
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let install_out = Command::new(npm_cmd)
+        .args(["install", "--offline", "--no-audit", "--no-fund", "--cache"])
+        .arg(&npm_cache)
+        .current_dir(&real_npm_proj)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "offline npm install failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert!(real_npm_proj.join("package-lock.json").is_file());
+
+    // Dedupe the real npm-installed node_modules first, then run `npm ci` over the deduped tree.
+    let rep_real = run_dedupe_project(
+        &real_npm_proj,
+        &store_base,
+        &[],
+        &cfg,
+        &mut db,
+        true,
+        true,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(rep_real.applied);
+
+    let ci_out = Command::new(npm_cmd)
+        .args(["ci", "--offline", "--no-audit", "--no-fund", "--cache"])
+        .arg(&npm_cache)
+        .current_dir(&real_npm_proj)
+        .output()
+        .unwrap();
+    let ci_stderr = String::from_utf8_lossy(&ci_out.stderr);
+    assert!(
+        ci_out.status.success(),
+        "npm ci on deduped node_modules failed (status {:?}): {ci_stderr}",
+        ci_out.status.code()
+    );
+    assert!(
+        !ci_stderr.contains("EPERM"),
+        "unexpected EPERM in npm ci stderr: {ci_stderr}"
+    );
+    assert!(real_npm_proj
+        .join("node_modules/local-dep/index.js")
+        .is_file());
+
+    // Confirm Project B's CAS links still pass verify after real `npm ci` on `real-npm-a`.
+    let ver_b_after =
+        verify_and_repair_links(&db, &store_base, Some(proj_b_str.as_str()), false).unwrap();
+    assert_eq!(ver_b_after.ok_count, ver_b_after.links_checked);
+    assert_eq!(ver_b_after.drifted_count, 0);
+}

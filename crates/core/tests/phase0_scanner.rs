@@ -506,3 +506,163 @@ fn cli_json_contract_and_exit_codes() {
     assert!(doc_json["data"]["filesystems"].is_array());
     assert!(doc_json["warnings"].is_array());
 }
+
+#[test]
+fn non_git_cargo_workspace_collapses_three_members() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("cargo-ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\"]\n",
+    )
+    .unwrap();
+    for m in ["a", "b", "c"] {
+        let member = ws.join("crates").join(m);
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname = \"{m}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+    }
+
+    let cfg = Config::default();
+    let cancel = AtomicBool::new(false);
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.projects.len(), 1);
+    let p = &report.projects[0];
+    assert!(!p.is_git);
+    assert_eq!(p.ecosystem, "rust");
+    assert_eq!(p.nested_projects, 3);
+}
+
+#[test]
+fn non_git_npm_and_pnpm_workspaces_collapse_two_packages() {
+    // 1. npm workspace (`package.json` with `"workspaces"`)
+    let npm_dir = TempDir::new().unwrap();
+    let npm_ws = npm_dir.path().join("npm-ws");
+    fs::create_dir_all(&npm_ws).unwrap();
+    fs::write(
+        npm_ws.join("package.json"),
+        r#"{"name":"npm-ws","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    for pkg in ["web", "api"] {
+        let p = npm_ws.join("packages").join(pkg);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("package.json"),
+            format!(r#"{{"name":"{pkg}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+    }
+
+    let cfg = Config::default();
+    let cancel = AtomicBool::new(false);
+    let npm_rep = run_scan(
+        &default_req(npm_dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(npm_rep.projects.len(), 1);
+    assert!(!npm_rep.projects[0].is_git);
+    assert_eq!(npm_rep.projects[0].nested_projects, 2);
+
+    // 2. pnpm workspace (`pnpm-workspace.yaml`)
+    let pnpm_dir = TempDir::new().unwrap();
+    let pnpm_ws = pnpm_dir.path().join("pnpm-ws");
+    fs::create_dir_all(&pnpm_ws).unwrap();
+    fs::write(
+        pnpm_ws.join("pnpm-workspace.yaml"),
+        "packages:\n  - \"packages/*\"\n",
+    )
+    .unwrap();
+    for pkg in ["core", "cli"] {
+        let p = pnpm_ws.join("packages").join(pkg);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("package.json"),
+            format!(r#"{{"name":"{pkg}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+    }
+
+    let pnpm_rep = run_scan(
+        &default_req(pnpm_dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(pnpm_rep.projects.len(), 1);
+    assert!(!pnpm_rep.projects[0].is_git);
+    assert_eq!(pnpm_rep.projects[0].nested_projects, 2);
+}
+
+#[test]
+fn unrelated_sibling_non_git_projects_are_not_collapsed() {
+    let dir = TempDir::new().unwrap();
+    let p1 = dir.path().join("alpha");
+    let p2 = dir.path().join("beta");
+    fs::create_dir_all(&p1).unwrap();
+    fs::create_dir_all(&p2).unwrap();
+    fs::write(p1.join("package.json"), r#"{"name":"alpha"}"#).unwrap();
+    fs::write(
+        p2.join("Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let cfg = Config::default();
+    let cancel = AtomicBool::new(false);
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.projects.len(), 2);
+    assert!(report.projects.iter().all(|p| p.nested_projects == 0));
+}
+
+#[test]
+fn cargo_workspace_member_with_own_git_is_not_collapsed() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    let sub_git = ws.join("crates").join("sub-repo");
+    fs::create_dir_all(sub_git.join(".git")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/sub-repo\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        sub_git.join("Cargo.toml"),
+        "[package]\nname = \"sub-repo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let cfg = Config::default();
+    let cancel = AtomicBool::new(false);
+    let report = run_scan(
+        &default_req(dir.path().to_path_buf(), &cfg),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.projects.len(),
+        2,
+        "member with its own .git repo must NOT be collapsed into parent workspace"
+    );
+}

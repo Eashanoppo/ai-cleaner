@@ -181,6 +181,7 @@ struct DiscoveredRoot {
     is_git: bool,
     is_worktree: bool,
     has_own_dot_git: bool,
+    is_workspace_root: bool,
     git_remote_host: Option<String>,
     git_remote_owner: Option<String>,
     git_remote_repo: Option<String>,
@@ -500,37 +501,39 @@ fn discover_roots_pass_a(
         }
     }
 
-    collapse_nested_git_roots(raw_roots)
+    collapse_nested_roots(raw_roots)
 }
 
 /// Collapse nested manifest directories contained inside an enclosing Git repo
-/// root so monorepo subpackages are counted under the repo rather than reported
-/// as separate untracked projects (PRD review P1-2).
-fn collapse_nested_git_roots(mut roots: Vec<DiscoveredRoot>) -> Vec<DiscoveredRoot> {
+/// root OR non-Git workspace root (`Cargo.toml` `[workspace]`, `package.json`
+/// `"workspaces"`, `pnpm-workspace.yaml`) so monorepo subpackages are counted
+/// under the parent rather than reported as separate projects.
+/// Never collapses a child directory that has its own `.git` repository.
+fn collapse_nested_roots(mut roots: Vec<DiscoveredRoot>) -> Vec<DiscoveredRoot> {
     roots.sort_by_key(|r| r.path.components().count());
 
-    let mut top_git_roots: Vec<usize> = Vec::new();
+    let mut parent_roots: Vec<usize> = Vec::new();
     let mut keep = vec![true; roots.len()];
 
     for i in 0..roots.len() {
-        let mut enclosed_by_git = None;
-        for &git_idx in &top_git_roots {
-            if roots[i].path != roots[git_idx].path
-                && roots[i].path.starts_with(&roots[git_idx].path)
+        let mut enclosed_by_parent = None;
+        for &parent_idx in &parent_roots {
+            if roots[i].path != roots[parent_idx].path
+                && roots[i].path.starts_with(&roots[parent_idx].path)
             {
-                // Keep nested worktrees/submodules with their own `.git` entry;
-                // collapse monorepo subpackages inheriting the parent `.git` into the repo root.
+                // Keep nested Git repositories/worktrees with their own `.git` entry;
+                // collapse monorepo/workspace subpackages into the enclosing root.
                 if !roots[i].has_own_dot_git {
-                    enclosed_by_git = Some(git_idx);
+                    enclosed_by_parent = Some(parent_idx);
                     break;
                 }
             }
         }
-        if let Some(parent_idx) = enclosed_by_git {
+        if let Some(parent_idx) = enclosed_by_parent {
             keep[i] = false;
             roots[parent_idx].nested_projects += 1;
-        } else if roots[i].is_git {
-            top_git_roots.push(i);
+        } else if roots[i].is_git || roots[i].is_workspace_root {
+            parent_roots.push(i);
         }
     }
 
@@ -539,6 +542,57 @@ fn collapse_nested_git_roots(mut roots: Vec<DiscoveredRoot>) -> Vec<DiscoveredRo
         .enumerate()
         .filter_map(|(idx, r)| if keep[idx] { Some(r) } else { None })
         .collect()
+}
+
+fn is_workspace_manifest_dir(ext_dir: &Path, names: &[String]) -> (bool, bool) {
+    let has_file = |target: &str| names.iter().any(|n| n.eq_ignore_ascii_case(target));
+
+    let cargo_ws = if has_file("Cargo.toml") {
+        fs::read_to_string(ext_dir.join("Cargo.toml"))
+            .ok()
+            .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+            .and_then(|val| val.get("workspace").and_then(|w| w.as_table()).cloned())
+            .is_some()
+    } else {
+        false
+    };
+
+    let npm_ws = if has_file("package.json") {
+        fs::read_to_string(ext_dir.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|val| match val.get("workspaces") {
+                Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+                Some(serde_json::Value::Object(obj)) => obj
+                    .get("packages")
+                    .and_then(|p| p.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(!obj.is_empty()),
+                _ => false,
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let pnpm_ws = if has_file("pnpm-workspace.yaml") {
+        fs::read_to_string(ext_dir.join("pnpm-workspace.yaml"))
+            .ok()
+            .and_then(|raw| yaml_serde::from_str::<yaml_serde::Value>(&raw).ok())
+            .and_then(|val| {
+                val.as_mapping()
+                    .and_then(|map| {
+                        map.get(yaml_serde::Value::String("packages".to_string()))
+                            .and_then(|p| p.as_sequence())
+                    })
+                    .cloned()
+            })
+            .is_some()
+    } else {
+        false
+    };
+
+    (cargo_ws || npm_ws || pnpm_ws, pnpm_ws)
 }
 
 fn classify_project_dir(dir: &Path, scan_root: &Path) -> Option<DiscoveredRoot> {
@@ -557,9 +611,10 @@ fn classify_project_dir(dir: &Path, scan_root: &Path) -> Option<DiscoveredRoot> 
     let has_csproj = names
         .iter()
         .any(|n| n.to_ascii_lowercase().ends_with(".csproj"));
+    let (is_workspace_root, is_pnpm_workspace) = is_workspace_manifest_dir(&ext_dir, &names);
 
     let mut ecosystem: Option<&str> = None;
-    if has_file("package.json") {
+    if has_file("package.json") || is_pnpm_workspace {
         ecosystem = Some("node");
     } else if has_file("Cargo.toml") {
         ecosystem = Some("rust");
@@ -605,6 +660,7 @@ fn classify_project_dir(dir: &Path, scan_root: &Path) -> Option<DiscoveredRoot> 
         is_git,
         is_worktree,
         has_own_dot_git,
+        is_workspace_root,
         git_remote_host,
         git_remote_owner,
         git_remote_repo,
