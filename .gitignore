@@ -11,3 +11,6 @@ mutants.out/
 *.lock
 !Cargo.lock
 *.log
+doc/
+project_update.md
+prompt_set_final.md
