@@ -438,6 +438,7 @@ pub fn build_dedupe_plan(
     let mut planned_shard_counts: BTreeMap<(String, u32), u64> = BTreeMap::new();
     let mut distinct_inodes_in_plan: HashSet<InodeKey> = HashSet::new();
     let mut estimated_savings: u64 = 0;
+    let expected_fs_id = InodeKey::from_path(&nm_dir).map(|k| k.fs_id);
 
     let walker = WalkDir::new(&nm_dir)
         .follow_links(false)
@@ -494,6 +495,18 @@ pub fn build_dedupe_plan(
         };
 
         if meta.is_dir() {
+            if proj_fs.btrfs_subvol_id.is_some() {
+                if let Ok(os_id) = sys::query_os_fs_identity(raw_path) {
+                    if os_id.device_hex != proj_fs.device_hex
+                        || os_id.btrfs_subvol_id != proj_fs.btrfs_subvol_id
+                    {
+                        return Err(CleanerError::PreconditionFailed {
+                            project: canon_proj,
+                            reason: PreconditionReason::CrossVolume,
+                        });
+                    }
+                }
+            }
             continue;
         }
 
@@ -514,19 +527,27 @@ pub fn build_dedupe_plan(
             continue;
         }
 
-        // Verify candidate resides on the same filesystem as the project/store.
-        let cand_fs = fs_identity::inspect_path(&display_path)?;
-        if cand_fs.device_hex != proj_fs.device_hex
-            || cand_fs.btrfs_subvol_id != proj_fs.btrfs_subvol_id
-        {
-            return Err(CleanerError::PreconditionFailed {
-                project: canon_proj,
-                reason: PreconditionReason::CrossVolume,
-            });
-        }
-
         let (apparent, allocated, target_inode) =
             metrics::measure_file_space(raw_path).unwrap_or((meta.len(), meta.len(), None));
+
+        // Fast same-filesystem check via OS `fs_id` (`volume_serial_number` / `st_dev`);
+        // only fall back to full `inspect_path` if `fs_id` is absent or differs.
+        let fs_id_matches = expected_fs_id
+            .as_ref()
+            .zip(target_inode.as_ref())
+            .is_some_and(|(exp, tin)| exp == &tin.fs_id);
+        if !fs_id_matches {
+            let cand_fs = fs_identity::inspect_path(&display_path)?;
+            if cand_fs.device_hex != proj_fs.device_hex
+                || cand_fs.btrfs_subvol_id != proj_fs.btrfs_subvol_id
+            {
+                return Err(CleanerError::PreconditionFailed {
+                    project: canon_proj,
+                    reason: PreconditionReason::CrossVolume,
+                });
+            }
+        }
+
         total_allocated_bytes = total_allocated_bytes.saturating_add(allocated);
 
         // Stream-hash (or cache hit) to obtain real BLAKE3 digest.

@@ -46,6 +46,46 @@ pub enum LinkProbeOutcome {
     NotProbed { reason: String },
 }
 
+/// Live OS copy-on-write reflink probe outcome (`clonefile` on APFS, `FICLONE` on btrfs/XFS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReflinkProbeOutcome {
+    Supported { reason: String },
+    CrossDevice { reason: String },
+    Unsupported { reason: String },
+    NotProbed { reason: String },
+}
+
+/// Summary capability badge for a mounted drive or filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveCapabilityBadge {
+    HardlinkReady,
+    ReflinkCapable,
+    ScanOnly,
+    ReadOnly,
+}
+
+/// Drive-level descriptor exposed to CLI/GUI drive pickers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveDescriptor {
+    pub device_hex: String,
+    pub mount_point: PathBuf,
+    pub name: String,
+    pub fs_kind: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub is_readonly: bool,
+    pub is_removable: bool,
+    pub supports_hardlinks: bool,
+    pub supports_reflinks: bool,
+    pub reflink_probe: ReflinkProbeOutcome,
+    pub capability_badge: DriveCapabilityBadge,
+    pub capability_summary: String,
+    pub dedupe_disabled_reason: Option<String>,
+}
+
 /// Real measured descriptor of a mounted filesystem or inspected path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilesystemInfo {
@@ -297,6 +337,35 @@ pub fn probe_hardlink(store_dir: &Path, target_dir: &Path) -> LinkProbeOutcome {
     }
 }
 
+/// Pre-canonicalize a list of excluded root paths ONCE before a large directory walk.
+/// Pair with [`is_path_in_canonical_exclusions`] to avoid calling `fs::canonicalize`
+/// on every directory on disk (which is orders of magnitude slower on Windows NTFS).
+pub fn precompute_canonical_exclusions(excluded_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(excluded_roots.len());
+    for root in excluded_roots {
+        let ext_root = to_extended_path(root);
+        let canon = fs::canonicalize(&ext_root)
+            .map(|p| strip_extended_prefix(&p))
+            .unwrap_or_else(|_| strip_extended_prefix(root));
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+/// Fast zero-syscall check against pre-canonicalized exclusion roots.
+/// Only safe when symlinks/reparse points are not followed during traversal.
+pub fn is_path_in_canonical_exclusions(candidate: &Path, canon_excluded: &[PathBuf]) -> bool {
+    let clean_cand = strip_extended_prefix(candidate);
+    for root in canon_excluded {
+        if paths_match_or_descendant(&clean_cand, root) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Canonicalized path-component self-exclusion check (never raw string prefix).
 pub fn is_self_excluded(candidate: &Path, excluded_roots: &[PathBuf]) -> bool {
     let ext_cand = to_extended_path(candidate);
@@ -371,7 +440,7 @@ pub fn classify_fs(
     if lower.contains("refs") {
         return (
             false,
-            true,
+            false,
             Some("ReFS does not support hard links for deduplication".to_string()),
         );
     }
@@ -418,7 +487,10 @@ pub fn classify_fs(
     if lower.contains("zfs") {
         return (true, true, None);
     }
-    if lower.contains("ntfs") || lower.contains("ext4") || lower.contains("xfs") {
+    if lower.contains("xfs") {
+        return (true, cfg!(target_os = "linux"), None);
+    }
+    if lower.contains("ntfs") || lower.contains("ext4") {
         return (true, false, None);
     }
 
@@ -485,6 +557,243 @@ pub fn detect_cloud_sync(path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Return `true` if `meta` represents a symlink or Windows NTFS reparse point / junction.
+pub fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` if `meta` marks a cloud placeholder file (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`,
+/// `FILE_ATTRIBUTE_RECALL_ON_OPEN`, or `FILE_ATTRIBUTE_OFFLINE`) that must never be opened/read.
+pub fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        (attrs
+            & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_OFFLINE))
+            != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Perform a runtime copy-on-write reflink capability probe (`clonefile` on APFS,
+/// `FICLONE` on btrfs/XFS) between `store_dir` and `target_dir`.
+///
+/// Gated strictly on an actual OS syscall probe, never on platform name alone.
+pub fn probe_reflink(store_dir: &Path, target_dir: &Path) -> ReflinkProbeOutcome {
+    let ext_store = to_extended_path(store_dir);
+    let ext_target = to_extended_path(target_dir);
+
+    if let Err(err) = fs::create_dir_all(&ext_store) {
+        return ReflinkProbeOutcome::NotProbed {
+            reason: format!("cannot prepare store dir {}: {err}", store_dir.display()),
+        };
+    }
+    if !ext_target.exists() {
+        return ReflinkProbeOutcome::NotProbed {
+            reason: format!("target directory does not exist: {}", target_dir.display()),
+        };
+    }
+
+    let token = Uuid::new_v4();
+    let src = ext_store.join(format!(".ai-cleaner-reflink-src-{token}.tmp"));
+    let dst = ext_target.join(format!(".ai-cleaner-reflink-dst-{token}.tmp"));
+
+    struct CleanupGuard(PathBuf, PathBuf);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.1);
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = CleanupGuard(src.clone(), dst.clone());
+
+    match File::create(&src) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(b"ai-cleaner-reflink-probe") {
+                return ReflinkProbeOutcome::NotProbed {
+                    reason: format!("failed writing reflink probe file: {e}"),
+                };
+            }
+            let _ = f.sync_all();
+        }
+        Err(e) => {
+            return ReflinkProbeOutcome::NotProbed {
+                reason: format!(
+                    "cannot create reflink probe file in {}: {e}",
+                    store_dir.display()
+                ),
+            };
+        }
+    }
+
+    match sys::try_reflink_file(&src, &dst) {
+        Ok(true) => ReflinkProbeOutcome::Supported {
+            reason: "runtime CoW reflink probe succeeded".to_string(),
+        },
+        Ok(false) => ReflinkProbeOutcome::Unsupported {
+            reason: "OS/filesystem reported CoW reflink unsupported; .venv/target stay report + prune only".to_string(),
+        },
+        Err(e) if is_cross_device_error(&e) => ReflinkProbeOutcome::CrossDevice {
+            reason: format!("reflink rejected across devices/subvolumes: {e}"),
+        },
+        Err(e) => ReflinkProbeOutcome::Unsupported {
+            reason: format!("reflink probe failed: {e}"),
+        },
+    }
+}
+
+/// Enumerate all mounted disk drives with live space measurements and capability badges.
+///
+/// When `probe_dir_for_reflinks` is `Some(store_dir)` on a CoW-candidate mount, a live
+/// `probe_reflink` is attempted inside `store_dir` only if `store_dir` lives on that mount;
+/// otherwise external drives are never written to during read-only enumeration.
+pub fn list_drives(probe_store_dir: Option<&Path>) -> Vec<DriveDescriptor> {
+    let disks = match Disks::new_with_refreshed_list() {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!("failed to enumerate system drives: {err}");
+            return Vec::new();
+        }
+    };
+    let fs_entries = list_filesystems();
+    let mut out = Vec::new();
+
+    for disk in disks.iter() {
+        let mount_point = strip_extended_prefix(disk.mount_point());
+        let disk_name = disk.name().to_string_lossy().trim().to_string();
+        let display_name = if disk_name.is_empty() {
+            mount_point.display().to_string()
+        } else {
+            format!("{} ({})", disk_name, mount_point.display())
+        };
+        let is_removable = disk.is_removable();
+        let matched = fs_entries.iter().find(|f| f.mount_point == mount_point);
+
+        let (device_hex, fs_kind, supports_hardlinks, supports_reflinks, is_readonly, reason) =
+            if let Some(info) = matched {
+                (
+                    info.device_hex.clone(),
+                    info.fs_kind.clone(),
+                    info.supports_hardlinks,
+                    info.supports_reflinks,
+                    info.is_readonly,
+                    info.reason.clone(),
+                )
+            } else {
+                let fk = disk.file_system().to_string_lossy().trim().to_string();
+                let (hl, rl, rsn) = classify_fs(&fk, &mount_point, disk.is_read_only());
+                (
+                    fallback_device_hex(&mount_point, &fk, disk.total_space()),
+                    fk,
+                    hl,
+                    rl,
+                    disk.is_read_only(),
+                    rsn,
+                )
+            };
+
+        let total_bytes = disk.total_space();
+        let available_bytes = disk.available_space();
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+
+        let reflink_probe = if !supports_reflinks {
+            ReflinkProbeOutcome::Unsupported {
+                reason: format!(
+                    "{fs_kind} does not support CoW reflinks; .venv/target stay report + prune only"
+                ),
+            }
+        } else if let Some(store_dir) = probe_store_dir {
+            let store_norm = normalize_for_mount_match(store_dir);
+            let mount_norm = normalize_for_mount_match(&mount_point);
+            if starts_with_mount(&store_norm, &mount_norm) {
+                probe_reflink(store_dir, store_dir)
+            } else {
+                ReflinkProbeOutcome::NotProbed {
+                    reason: "CoW candidate; runtime reflink probe runs when targeting this drive"
+                        .to_string(),
+                }
+            }
+        } else {
+            ReflinkProbeOutcome::NotProbed {
+                reason: "runtime reflink probe pending".to_string(),
+            }
+        };
+
+        let reflink_verified = matches!(reflink_probe, ReflinkProbeOutcome::Supported { .. });
+        let capability_badge = if is_readonly {
+            DriveCapabilityBadge::ReadOnly
+        } else if reflink_verified {
+            DriveCapabilityBadge::ReflinkCapable
+        } else if supports_hardlinks {
+            DriveCapabilityBadge::HardlinkReady
+        } else {
+            DriveCapabilityBadge::ScanOnly
+        };
+
+        let capability_summary = match capability_badge {
+            DriveCapabilityBadge::ReadOnly => {
+                "Read-only mount: scan-only, no mutations".to_string()
+            }
+            DriveCapabilityBadge::ReflinkCapable => {
+                format!("{fs_kind}: CoW reflink verified (node_modules + .venv/target dedupe)")
+            }
+            DriveCapabilityBadge::HardlinkReady => {
+                format!("{fs_kind}: hard-link dedupe for node_modules; .venv/target report + prune")
+            }
+            DriveCapabilityBadge::ScanOnly => reason
+                .clone()
+                .unwrap_or_else(|| format!("{fs_kind}: scan-only, hard-link dedupe disabled")),
+        };
+
+        let dedupe_disabled_reason = if !supports_hardlinks && !reflink_verified {
+            reason.clone().or_else(|| Some(capability_summary.clone()))
+        } else {
+            None
+        };
+
+        out.push(DriveDescriptor {
+            device_hex,
+            mount_point,
+            name: display_name,
+            fs_kind,
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            is_readonly,
+            is_removable,
+            supports_hardlinks,
+            supports_reflinks: reflink_verified,
+            reflink_probe,
+            capability_badge,
+            capability_summary,
+            dedupe_disabled_reason,
+        });
+    }
+
+    out
 }
 
 fn is_cross_device_error(err: &std::io::Error) -> bool {

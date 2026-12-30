@@ -22,6 +22,12 @@ use ai_cleaner_core::cache::sweep_caches;
 use ai_cleaner_core::config::{AppPaths, Config};
 use ai_cleaner_core::db::IndexDb;
 use ai_cleaner_core::dedupe::{run_dedupe_project, undo_batch};
+use ai_cleaner_core::delete_project::{
+    delete_project_transactional, empty_project_quarantine, ProjectDeleteMode,
+};
+use ai_cleaner_core::duplicates::{
+    detect_duplicates, DuplicateCandidate, DEFAULT_MIN_FUZZY_SIMILARITY,
+};
 use ai_cleaner_core::env_setup::{
     apply_env_plans, managed_cache_env_vars, plan_shell_profile_edit, resolve_user_shell_profile,
     revert_env_changes,
@@ -31,9 +37,12 @@ use ai_cleaner_core::ports::{
     execute_kill_with_toctou, KillTargetSnapshot, GRACEFUL_WAIT_SECS, SUPERVISOR_REBIND_WINDOW_SECS,
 };
 use ai_cleaner_core::prune::{
-    evaluate_prune_candidates, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS,
+    clean_unity_library_cache, evaluate_prune_candidates, prune_project,
+    prune_project_with_classes, purge_class_a_caches_safely, wake_project, DEFAULT_QUARANTINE_DAYS,
 };
-use ai_cleaner_core::scanner::{run_scan, ScanMode, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH};
+use ai_cleaner_core::scanner::{
+    run_multi_root_scan, run_scan, ScanMode, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH,
+};
 use ai_cleaner_core::store::discover_stores;
 use ai_cleaner_core::sys::SocketProtocol;
 use ai_cleaner_gui_bridge::{
@@ -89,23 +98,43 @@ enum AutostartAction {
 
 struct DaemonState {
     active_job: Mutex<Option<String>>,
+    cancel_requested: AtomicBool,
     paused_on_battery: AtomicBool,
     watched_roots: Mutex<Vec<PathBuf>>,
     events: Mutex<Vec<DaemonEventDto>>,
+    latest_job_progress: Mutex<Option<DaemonEventDto>>,
 }
 
 impl DaemonState {
     fn new() -> Self {
         Self {
             active_job: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
             paused_on_battery: AtomicBool::new(false),
             watched_roots: Mutex::new(Vec::new()),
             events: Mutex::new(Vec::new()),
+            latest_job_progress: Mutex::new(None),
         }
     }
 
     fn push_event(&self, kind: &str, message: impl Into<String>) {
-        self.push_progress(kind, message, None, None, None, None, None);
+        let ev = DaemonEventDto {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            kind: kind.to_string(),
+            message: message.into(),
+            ts: unix_now_secs(),
+            phase: None,
+            current: None,
+            total: None,
+            bytes: None,
+            eta_secs: None,
+        };
+        if let Ok(mut guard) = self.events.lock() {
+            if guard.len() >= 200 {
+                guard.remove(0);
+            }
+            guard.push(ev);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,21 +148,25 @@ impl DaemonState {
         bytes: Option<u64>,
         eta_secs: Option<u64>,
     ) {
+        let ev = DaemonEventDto {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            kind: kind.to_string(),
+            message: message.into(),
+            ts: unix_now_secs(),
+            phase,
+            current,
+            total,
+            bytes,
+            eta_secs,
+        };
+        if let Ok(mut jp) = self.latest_job_progress.lock() {
+            *jp = Some(ev.clone());
+        }
         if let Ok(mut guard) = self.events.lock() {
             if guard.len() >= 200 {
                 guard.remove(0);
             }
-            guard.push(DaemonEventDto {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                kind: kind.to_string(),
-                message: message.into(),
-                ts: unix_now_secs(),
-                phase,
-                current,
-                total,
-                bytes,
-                eta_secs,
-            });
+            guard.push(ev);
         }
     }
 
@@ -301,19 +334,27 @@ fn run_daemon(paths: &AppPaths) -> Result<()> {
             let paused = w_config.scan.pause_on_battery && on_battery;
             w_state.paused_on_battery.store(paused, Ordering::Relaxed);
 
-            if let Some(ref mut w) = watcher {
-                if let Ok(roots) = w_state.watched_roots.lock() {
-                    w.sync_roots(&roots);
+            let job_busy = w_state
+                .active_job
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+
+            if !job_busy {
+                if let Some(ref mut w) = watcher {
+                    if let Ok(roots) = w_state.watched_roots.lock() {
+                        w.sync_roots(&roots);
+                    }
+                    let ctx = watcher::PollContext {
+                        paused_on_battery: paused,
+                        db: &w_db,
+                        config: &w_config,
+                        store_base: &w_store_base,
+                        excluded_roots: &w_excluded,
+                        check_drift: false,
+                    };
+                    w.poll_and_process(&ctx, |kind, msg| w_state.push_event(kind, msg));
                 }
-                let ctx = watcher::PollContext {
-                    paused_on_battery: paused,
-                    db: &w_db,
-                    config: &w_config,
-                    store_base: &w_store_base,
-                    excluded_roots: &w_excluded,
-                    check_drift: true,
-                };
-                w.poll_and_process(&ctx, |kind, msg| w_state.push_event(kind, msg));
             }
 
             if sleep_interruptible(&w_shutdown, 1) {
@@ -494,6 +535,45 @@ fn run_scheduled_checks(
     }
 }
 
+struct JobReleaseGuard<'a>(&'a DaemonState);
+
+impl Drop for JobReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_job();
+    }
+}
+
+fn format_scan_event_message(
+    root_label: Option<&str>,
+    ev: &ai_cleaner_core::scanner::ScanProgress,
+) -> String {
+    let prefix = root_label.map(|r| format!("{r}: ")).unwrap_or_default();
+    if ev.phase == "discover" {
+        format!(
+            "{prefix}Discovering — {} folders checked, {} project(s) found",
+            ev.files_processed, ev.projects_done
+        )
+    } else {
+        format!(
+            "{prefix}Measuring — {}/{} project(s), {} files",
+            ev.projects_done, ev.projects_total, ev.files_processed
+        )
+    }
+}
+
+fn push_daemon_error(state: &DaemonState, msg: String) {
+    warn!("{msg}");
+    state.push_progress(
+        "job_error",
+        msg,
+        Some("done".to_string()),
+        Some(1),
+        Some(1),
+        None,
+        Some(0),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_client(
     stream: TcpStream,
@@ -527,16 +607,16 @@ fn handle_client(
         }
         Ok(IpcRequest::Subscribe) => {
             let latest = state
-                .events
+                .latest_job_progress
                 .lock()
                 .ok()
-                .and_then(|g| g.last().cloned())
+                .and_then(|g| g.clone())
                 .unwrap_or_else(|| DaemonEventDto {
                     protocol_version: IPC_PROTOCOL_VERSION,
                     kind: "heartbeat".to_string(),
-                    message: "subscribed".to_string(),
+                    message: "idle".to_string(),
                     ts: unix_now_secs(),
-                    phase: None,
+                    phase: Some("done".to_string()),
                     current: None,
                     total: None,
                     bytes: None,
@@ -558,11 +638,13 @@ fn handle_client(
                 let j_store = store_base.clone();
                 let j_data = paths.data_dir.clone();
                 let j_cfg_dir = paths.config_dir.clone();
+                state.cancel_requested.store(false, Ordering::Relaxed);
                 thread::spawn(move || {
+                    let _release_guard = JobReleaseGuard(&j_state);
                     j_state.push_progress(
                         "job_started",
-                        &job_kind,
-                        Some(job_kind.clone()),
+                        format!("Starting {job_kind}..."),
+                        Some("discover".to_string()),
                         Some(0),
                         Some(0),
                         Some(0),
@@ -571,10 +653,11 @@ fn handle_client(
                     let target = path
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."));
+                    let mut finished_msg = format!("{job_kind} finished");
                     match job_kind.as_str() {
                         "scan" => {
                             let req = ScanRequest {
-                                scan_root: target,
+                                scan_root: target.clone(),
                                 mode: ScanMode::Full,
                                 max_depth: DEFAULT_DISCOVERY_MAX_DEPTH,
                                 config: &j_cfg,
@@ -582,24 +665,44 @@ fn handle_client(
                                 previous_cursor: None,
                                 known_project_roots: Vec::new(),
                             };
-                            let cancel = AtomicBool::new(false);
-                            if let Ok(rep) = run_scan(&req, &cancel, |ev| {
+                            let target_label = target.display().to_string();
+                            match run_scan(&req, &j_state.cancel_requested, |ev| {
                                 j_state.push_progress(
                                     "progress",
-                                    format!("scanning {}", ev.phase),
+                                    format_scan_event_message(Some(&target_label), ev),
                                     Some(ev.phase.clone()),
                                     Some(ev.projects_done as u64),
                                     Some(ev.projects_total as u64),
-                                    Some(ev.apparent_bytes),
+                                    Some(if ev.phase == "discover" {
+                                        ev.files_processed
+                                    } else {
+                                        ev.apparent_bytes
+                                    }),
                                     ev.eta_seconds.map(|s| s.max(0.0) as u64),
                                 );
                             }) {
-                                if let Ok(mut g) = j_db.lock() {
-                                    let _ = g.record_scan_report(&rep);
+                                Ok(rep) => {
+                                    let count = rep.projects.len();
+                                    let cancelled = rep.cancelled;
+                                    if let Ok(mut g) = j_db.lock() {
+                                        let _ = g.record_scan_report(&rep);
+                                    }
+                                    if let Ok(mut roots) = j_state.watched_roots.lock() {
+                                        *roots = rep
+                                            .projects
+                                            .iter()
+                                            .map(|p| p.root_path.clone())
+                                            .collect();
+                                    }
+                                    finished_msg = if cancelled {
+                                        format!("Scan cancelled ({count} project(s) recorded)")
+                                    } else {
+                                        format!("Scan complete: {count} project(s) found")
+                                    };
                                 }
-                                if let Ok(mut roots) = j_state.watched_roots.lock() {
-                                    *roots =
-                                        rep.projects.iter().map(|p| p.root_path.clone()).collect();
+                                Err(err) => {
+                                    push_daemon_error(&j_state, format!("Scan failed: {err}"));
+                                    return;
                                 }
                             }
                         }
@@ -636,20 +739,155 @@ fn handle_client(
                     }
                     j_state.push_progress(
                         "job_finished",
-                        &job_kind,
+                        finished_msg,
                         Some("done".to_string()),
                         Some(1),
                         Some(1),
                         None,
                         Some(0),
                     );
-                    j_state.release_job();
                 });
                 IpcResponse::JobAccepted {
                     kind,
                     protocol_version: IPC_PROTOCOL_VERSION,
                 }
             }
+        }
+        Ok(IpcRequest::CancelActiveJob) => {
+            state.cancel_requested.store(true, Ordering::Relaxed);
+            state.push_event("job_cancelling", "Cancellation requested by user");
+            IpcResponse::ActionOk {
+                kind: "cancel_job".to_string(),
+                summary: "Cancellation requested for active job".to_string(),
+                undo_token: None,
+                payload_json: None,
+                protocol_version: IPC_PROTOCOL_VERSION,
+            }
+        }
+        Ok(IpcRequest::ScanDrives { roots }) => {
+            if roots.is_empty()
+                || roots
+                    .iter()
+                    .any(|r| r.trim().is_empty() || r.contains('\0'))
+            {
+                ipc_err("scan_drives requires at least one valid root path")
+            } else if let Err(reason) = state.try_claim_job("scan_drives") {
+                ipc_err(reason)
+            } else {
+                state.cancel_requested.store(false, Ordering::Relaxed);
+                let j_db = Arc::clone(db);
+                let j_cfg = Arc::new(Config::load_from_path(&paths.config_file).config);
+                let j_state = Arc::clone(state);
+                let j_store = store_base.clone();
+                let j_data = paths.data_dir.clone();
+                let j_cfg_dir = paths.config_dir.clone();
+                let root_paths: Vec<PathBuf> = roots.into_iter().map(PathBuf::from).collect();
+                thread::spawn(move || {
+                    let _release_guard = JobReleaseGuard(&j_state);
+                    j_state.push_progress(
+                        "job_started",
+                        format!(
+                            "Starting deep scan of {} drive/root(s)...",
+                            root_paths.len()
+                        ),
+                        Some("discover".to_string()),
+                        Some(0),
+                        Some(0),
+                        Some(0),
+                        None,
+                    );
+                    let excluded = vec![j_data, j_cfg_dir, j_store];
+                    match run_multi_root_scan(
+                        &root_paths,
+                        ScanMode::Full,
+                        DEFAULT_DISCOVERY_MAX_DEPTH,
+                        &j_cfg,
+                        &excluded,
+                        None,
+                        &j_state.cancel_requested,
+                        |root, ev| {
+                            let root_label = root.display().to_string();
+                            j_state.push_progress(
+                                "progress",
+                                format_scan_event_message(Some(&root_label), ev),
+                                Some(ev.phase.clone()),
+                                Some(ev.projects_done as u64),
+                                Some(ev.projects_total as u64),
+                                Some(if ev.phase == "discover" {
+                                    ev.files_processed
+                                } else {
+                                    ev.apparent_bytes
+                                }),
+                                ev.eta_seconds.map(|s| s.max(0.0) as u64),
+                            );
+                        },
+                    ) {
+                        Ok(multi) => {
+                            let mut all_roots = Vec::new();
+                            if let Ok(mut g) = j_db.lock() {
+                                for rep in &multi.reports {
+                                    let _ = g.record_scan_report(rep);
+                                    all_roots
+                                        .extend(rep.projects.iter().map(|p| p.root_path.clone()));
+                                }
+                            }
+                            if let Ok(mut watched) = j_state.watched_roots.lock() {
+                                *watched = all_roots;
+                            }
+                            let msg = if multi.cancelled {
+                                format!(
+                                    "Deep scan cancelled ({} project(s) indexed)",
+                                    multi.total_projects
+                                )
+                            } else {
+                                format!(
+                                    "Deep scan complete: {} project(s) across {} drive/root(s)",
+                                    multi.total_projects,
+                                    multi.reports.len()
+                                )
+                            };
+                            j_state.push_progress(
+                                "job_finished",
+                                msg,
+                                Some("done".to_string()),
+                                Some(1),
+                                Some(1),
+                                Some(multi.total_allocated_bytes),
+                                Some(0),
+                            );
+                        }
+                        Err(err) => {
+                            push_daemon_error(&j_state, format!("Deep scan failed: {err}"));
+                        }
+                    }
+                });
+                IpcResponse::JobAccepted {
+                    kind: "scan_drives".to_string(),
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                }
+            }
+        }
+        Ok(IpcRequest::UpdateScanSettings {
+            disabled_default_exclusions,
+            custom_skip_paths,
+        }) => handle_update_scan_settings(paths, &disabled_default_exclusions, &custom_skip_paths),
+        Ok(IpcRequest::DeleteProject {
+            project_root,
+            mode,
+            typed_confirm,
+            confirmed_yes,
+        }) => handle_delete_project(
+            db,
+            state,
+            paths,
+            store_base,
+            &project_root,
+            &mode,
+            typed_confirm.as_deref(),
+            confirmed_yes,
+        ),
+        Ok(IpcRequest::EmptyProjectQuarantine { typed_confirm }) => {
+            handle_empty_project_quarantine(db, state, store_base, &typed_confirm)
         }
         Ok(IpcRequest::ApplyDedupe {
             project_root,
@@ -663,10 +901,46 @@ fn handle_client(
             &project_root,
             confirmed_yes,
         ),
+        Ok(IpcRequest::RunBatchDedupe {
+            project_roots,
+            confirmed_yes,
+        }) => handle_run_batch_dedupe(
+            db,
+            config,
+            state,
+            paths,
+            store_base,
+            &project_roots,
+            confirmed_yes,
+        ),
         Ok(IpcRequest::ApplyPrune {
             project_root,
             confirmed_yes,
         }) => handle_apply_prune(db, state, store_base, &project_root, confirmed_yes),
+        Ok(IpcRequest::RunBatchPruneCaches {
+            project_roots,
+            purge_immediately,
+            confirmed_yes,
+        }) => handle_run_batch_prune_caches(
+            db,
+            state,
+            store_base,
+            &project_roots,
+            purge_immediately,
+            confirmed_yes,
+        ),
+        Ok(IpcRequest::CleanUnityLibraries {
+            project_roots,
+            purge_immediately,
+            confirmed_yes,
+        }) => handle_clean_unity_libraries(
+            db,
+            state,
+            store_base,
+            &project_roots,
+            purge_immediately,
+            confirmed_yes,
+        ),
         Ok(IpcRequest::WakeProject { project_root }) => {
             handle_wake_project(db, state, store_base, &project_root)
         }
@@ -880,6 +1154,254 @@ fn handle_apply_prune(
             protocol_version: IPC_PROTOCOL_VERSION,
         },
         Err(err) => ipc_err(format!("prune failed: {err}")),
+    }
+}
+
+fn handle_run_batch_dedupe(
+    db: &Arc<Mutex<IndexDb>>,
+    config: &Arc<Config>,
+    state: &Arc<DaemonState>,
+    paths: &AppPaths,
+    store_base: &Path,
+    project_roots: &[String],
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("batch dedupe requires explicit confirmation");
+    }
+    if project_roots.is_empty() {
+        return ipc_err("no projects selected for batch dedupe");
+    }
+    for r in project_roots {
+        if r.is_empty() || r.contains('\0') {
+            return ipc_err("invalid project_root in batch");
+        }
+    }
+    if let Err(e) = state.try_claim_job("batch_dedupe") {
+        return ipc_err(e);
+    }
+    let excluded = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        store_base.to_path_buf(),
+    ];
+    let cancel = AtomicBool::new(false);
+    let total_projs = project_roots.len();
+    let mut total_linked = 0u64;
+    let mut total_stored = 0u64;
+    let mut total_reclaimed = 0u64;
+    let mut last_undo: Option<String> = None;
+
+    let res: std::result::Result<(), String> = (|| {
+        let Ok(mut db_guard) = db.lock() else {
+            return Err("database mutex poisoned".to_string());
+        };
+        for (idx, raw) in project_roots.iter().enumerate() {
+            let proj_path = PathBuf::from(raw);
+            if !is_indexed_project(&db_guard, &proj_path) {
+                return Err(format!(
+                    "refusing dedupe: {} is not an indexed project",
+                    raw
+                ));
+            }
+            state.push_progress(
+                "progress",
+                format!("Deduplicating project {}/{total_projs}: {raw}", idx + 1),
+                Some("dedupe".to_string()),
+                Some(idx as u64),
+                Some(total_projs as u64),
+                Some(total_reclaimed),
+                None,
+            );
+            let rep = run_dedupe_project(
+                &proj_path,
+                store_base,
+                &excluded,
+                config,
+                &mut db_guard,
+                true,
+                true,
+                &cancel,
+                |_| {},
+            )
+            .map_err(|e| format!("dedupe failed on {raw}: {e}"))?;
+            total_linked = total_linked.saturating_add(rep.files_linked);
+            total_stored = total_stored.saturating_add(rep.blobs_stored);
+            total_reclaimed = total_reclaimed.saturating_add(rep.reclaimed_allocated_bytes);
+            if rep.undo_token.is_some() {
+                last_undo = rep.undo_token;
+            }
+        }
+        Ok(())
+    })();
+
+    state.release_job();
+    match res {
+        Ok(()) => IpcResponse::ActionOk {
+            kind: "batch_dedupe".to_string(),
+            summary: format!(
+                "Deduplicated {total_projs} project(s): linked {total_linked} file(s), stored {total_stored} blob(s), reclaimed {total_reclaimed} bytes"
+            ),
+            undo_token: last_undo,
+            payload_json: None,
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(msg) => ipc_err(msg),
+    }
+}
+
+fn handle_run_batch_prune_caches(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &Path,
+    project_roots: &[String],
+    purge_immediately: bool,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("batch cache prune requires explicit confirmation");
+    }
+    if project_roots.is_empty() {
+        return ipc_err("no projects selected for cache prune");
+    }
+    for r in project_roots {
+        if r.is_empty() || r.contains('\0') {
+            return ipc_err("invalid project_root in batch");
+        }
+    }
+    if let Err(e) = state.try_claim_job("batch_prune_caches") {
+        return ipc_err(e);
+    }
+    let total_projs = project_roots.len();
+    let mut total_reclaimed = 0u64;
+    let res: std::result::Result<(), String> = (|| {
+        let Ok(mut db_guard) = db.lock() else {
+            return Err("database mutex poisoned".to_string());
+        };
+        for (idx, raw) in project_roots.iter().enumerate() {
+            let proj_path = PathBuf::from(raw);
+            if !is_indexed_project(&db_guard, &proj_path) {
+                return Err(format!(
+                    "refusing cache prune: {} is not an indexed project",
+                    raw
+                ));
+            }
+            state.push_progress(
+                "progress",
+                format!(
+                    "Cleaning Class A build caches {}/{total_projs}: {raw}",
+                    idx + 1
+                ),
+                Some("prune_caches".to_string()),
+                Some(idx as u64),
+                Some(total_projs as u64),
+                Some(total_reclaimed),
+                None,
+            );
+            if purge_immediately {
+                let bytes = purge_class_a_caches_safely(&proj_path)
+                    .map_err(|e| format!("cache cleanup failed on {raw}: {e}"))?;
+                total_reclaimed = total_reclaimed.saturating_add(bytes);
+            } else {
+                let rep = prune_project_with_classes(
+                    &proj_path,
+                    store_base,
+                    &mut db_guard,
+                    DEFAULT_QUARANTINE_DAYS,
+                    true,
+                    true,
+                    false,
+                )
+                .map_err(|e| format!("cache quarantine failed on {raw}: {e}"))?;
+                total_reclaimed =
+                    total_reclaimed.saturating_add(rep.total_quarantined_allocated_bytes);
+            }
+        }
+        Ok(())
+    })();
+    state.release_job();
+    match res {
+        Ok(()) => IpcResponse::ActionOk {
+            kind: "batch_prune_caches".to_string(),
+            summary: if purge_immediately {
+                format!("Cleared Class A build caches across {total_projs} project(s): freed {total_reclaimed} bytes")
+            } else {
+                format!("Quarantined Class A build caches across {total_projs} project(s): {total_reclaimed} bytes")
+            },
+            undo_token: None,
+            payload_json: None,
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(msg) => ipc_err(msg),
+    }
+}
+
+fn handle_clean_unity_libraries(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &Path,
+    project_roots: &[String],
+    purge_immediately: bool,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("Unity Library cleanup requires explicit confirmation");
+    }
+    if project_roots.is_empty() {
+        return ipc_err("no Unity projects selected");
+    }
+    for r in project_roots {
+        if r.is_empty() || r.contains('\0') {
+            return ipc_err("invalid project_root in Unity batch");
+        }
+    }
+    if let Err(e) = state.try_claim_job("clean_unity_libraries") {
+        return ipc_err(e);
+    }
+    let total_projs = project_roots.len();
+    let mut total_reclaimed = 0u64;
+    let res: std::result::Result<(), String> = (|| {
+        let Ok(db_guard) = db.lock() else {
+            return Err("database mutex poisoned".to_string());
+        };
+        for (idx, raw) in project_roots.iter().enumerate() {
+            let proj_path = PathBuf::from(raw);
+            if !is_indexed_project(&db_guard, &proj_path) {
+                return Err(format!(
+                    "refusing Unity cleanup: {} is not an indexed project",
+                    raw
+                ));
+            }
+            state.push_progress(
+                "progress",
+                format!(
+                    "Cleaning Unity Library cache {}/{total_projs}: {raw}",
+                    idx + 1
+                ),
+                Some("unity_library".to_string()),
+                Some(idx as u64),
+                Some(total_projs as u64),
+                Some(total_reclaimed),
+                None,
+            );
+            let rep = clean_unity_library_cache(&proj_path, store_base, true, purge_immediately)
+                .map_err(|e| format!("Unity cleanup failed on {raw}: {e}"))?;
+            total_reclaimed = total_reclaimed.saturating_add(rep.allocated_bytes);
+        }
+        Ok(())
+    })();
+    state.release_job();
+    match res {
+        Ok(()) => IpcResponse::ActionOk {
+            kind: "clean_unity_libraries".to_string(),
+            summary: format!(
+                "Cleaned Unity Library/ caches across {total_projs} project(s): reclaimed {total_reclaimed} bytes"
+            ),
+            undo_token: None,
+            payload_json: None,
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(msg) => ipc_err(msg),
     }
 }
 
@@ -1121,6 +1643,167 @@ fn handle_update_config(paths: &AppPaths, update: &ConfigUpdateDto) -> IpcRespon
     }
 }
 
+fn handle_update_scan_settings(
+    paths: &AppPaths,
+    disabled_default_exclusions: &[String],
+    custom_skip_paths: &[String],
+) -> IpcResponse {
+    if custom_skip_paths.iter().any(|p| p.contains('\0'))
+        || disabled_default_exclusions
+            .iter()
+            .any(|id| id.contains('\0'))
+    {
+        return ipc_err("invalid NUL byte in scan settings");
+    }
+    let mut cfg = Config::load_from_path(&paths.config_file).config;
+    cfg.scan.disabled_default_exclusions = disabled_default_exclusions
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cfg.scan.skip_paths = custom_skip_paths
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
+    let toml_text = match cfg.to_toml_string() {
+        Ok(t) => t,
+        Err(err) => return ipc_err(format!("failed to serialize config: {err}")),
+    };
+    if let Some(parent) = paths.config_file.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            return ipc_err(format!("failed to create config dir: {err}"));
+        }
+    }
+    if let Err(err) = fs::write(&paths.config_file, toml_text) {
+        return ipc_err(format!("failed to write config: {err}"));
+    }
+    IpcResponse::ActionOk {
+        kind: "scan_settings_update".to_string(),
+        summary: "Saved scan exclusion settings".to_string(),
+        undo_token: None,
+        payload_json: None,
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_delete_project(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    paths: &AppPaths,
+    store_base: &Path,
+    project_root: &str,
+    mode_str: &str,
+    typed_confirm: Option<&str>,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("project deletion requires explicit confirmation");
+    }
+    if project_root.trim().is_empty() || project_root.contains('\0') {
+        return ipc_err("invalid project_root");
+    }
+    let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+        "quarantine" => ProjectDeleteMode::Quarantine,
+        "trash" | "recycle_bin" => ProjectDeleteMode::Trash,
+        "permanent" => ProjectDeleteMode::Permanent,
+        other => return ipc_err(format!("unknown delete mode: {other}")),
+    };
+    if let Err(e) = state.try_claim_job("delete_project") {
+        return ipc_err(e);
+    }
+    let cfg = Config::load_from_path(&paths.config_file).config;
+    let target = PathBuf::from(project_root);
+    let result = {
+        let Ok(mut db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        let indexed = db_guard.load_indexed_projects().unwrap_or_default();
+        let all_known: Vec<PathBuf> = indexed.iter().map(|r| r.root_path.clone()).collect();
+        let dup_candidates: Vec<DuplicateCandidate> = indexed
+            .iter()
+            .map(|r| {
+                let remote_url_sanitized = match (
+                    r.git_remote_host.as_deref(),
+                    r.git_remote_owner.as_deref(),
+                    r.git_remote_repo.as_deref(),
+                ) {
+                    (Some(h), Some(o), Some(repo)) => Some(format!("https://{h}/{o}/{repo}")),
+                    _ => None,
+                };
+                DuplicateCandidate {
+                    root_path: r.root_path.clone(),
+                    is_git: r.is_git,
+                    package_manager: r.package_manager.clone(),
+                    remote_url_sanitized,
+                }
+            })
+            .collect();
+        let dup_report = detect_duplicates(&dup_candidates, DEFAULT_MIN_FUZZY_SIMILARITY);
+        delete_project_transactional(
+            &target,
+            mode,
+            typed_confirm,
+            &all_known,
+            Some(&dup_report),
+            store_base,
+            Some(paths),
+            &cfg,
+            &mut db_guard,
+        )
+    };
+    state.release_job();
+    match result {
+        Ok(rep) => IpcResponse::ActionOk {
+            kind: "delete_project".to_string(),
+            summary: format!(
+                "Deleted {} via {:?} ({} bytes, {} project_links decremented)",
+                rep.project_root.display(),
+                rep.mode,
+                rep.allocated_bytes_reclaimed,
+                rep.project_links_removed
+            ),
+            undo_token: Some(rep.batch_id.clone()),
+            payload_json: serde_json::to_string(&rep).ok(),
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("delete project failed: {err}")),
+    }
+}
+
+fn handle_empty_project_quarantine(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &Path,
+    typed_confirm: &str,
+) -> IpcResponse {
+    if let Err(e) = state.try_claim_job("empty_quarantine") {
+        return ipc_err(e);
+    }
+    let result = {
+        let Ok(mut db_guard) = db.lock() else {
+            state.release_job();
+            return ipc_err("database mutex poisoned");
+        };
+        empty_project_quarantine(store_base, typed_confirm, &mut db_guard)
+    };
+    state.release_job();
+    match result {
+        Ok((count, bytes)) => IpcResponse::ActionOk {
+            kind: "empty_quarantine".to_string(),
+            summary: format!("Permanently purged {count} quarantined project(s) ({bytes} bytes)"),
+            undo_token: None,
+            payload_json: None,
+            protocol_version: IPC_PROTOCOL_VERSION,
+        },
+        Err(err) => ipc_err(format!("empty quarantine failed: {err}")),
+    }
+}
+
 fn handle_kill_port(
     _db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
@@ -1225,8 +1908,8 @@ fn build_status_response(
             }
         }
     };
-    let db_status = match db.lock() {
-        Ok(g) => match g.status() {
+    let db_status = match db.try_lock() {
+        Ok(g) => match g.status_lightweight() {
             Ok(s) => s,
             Err(e) => {
                 return IpcResponse::Error {
@@ -1234,6 +1917,14 @@ fn build_status_response(
                     protocol_version: IPC_PROTOCOL_VERSION,
                 }
             }
+        },
+        Err(std::sync::TryLockError::WouldBlock) => ai_cleaner_core::db::DbStatus {
+            path: PathBuf::new(),
+            journal_mode: "wal".to_string(),
+            schema_version: ai_cleaner_core::db::LATEST_SCHEMA_VERSION,
+            integrity_ok: true,
+            recovered_from_corrupt: false,
+            table_counts: std::collections::BTreeMap::new(),
         },
         Err(e) => {
             return IpcResponse::Error {

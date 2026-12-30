@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -56,6 +56,14 @@ pub struct DbStatus {
     pub integrity_ok: bool,
     pub recovered_from_corrupt: bool,
     pub table_counts: BTreeMap<String, u64>,
+}
+
+/// Fast SQLite aggregate summary used by the CLI/GUI overview.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuiStoreSummary {
+    pub store_allocated_bytes: u64,
+    pub already_shared_paths: u64,
+    pub linked_projects: BTreeMap<String, (u64, u64)>,
 }
 
 /// Real project metadata row read back from the SQLite `projects` table.
@@ -165,6 +173,27 @@ impl IndexDb {
         Ok(db)
     }
 
+    /// Fast read-only open for CLI/GUI queries (`projects`, `status`, `repos`).
+    /// Uses `SQLITE_OPEN_READ_ONLY` + `PRAGMA quick_check` so large indexes do
+    /// not trigger multi-second full B-tree scans or write-lock contention.
+    pub fn open_readonly_fast(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
+        let check: String = conn.query_row("PRAGMA quick_check;", [], |row| row.get(0))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            drop(conn);
+            return Self::open(path);
+        }
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            recovered_from_corrupt: false,
+        })
+    }
+
     /// Underlying file path of this SQLite database.
     pub fn path(&self) -> &Path {
         &self.path
@@ -208,6 +237,34 @@ impl IndexDb {
         let journal_mode = self.journal_mode()?;
         let schema_version = self.schema_version()?;
         let integrity_ok = self.integrity_check()?;
+        let mut table_counts = BTreeMap::new();
+        for &table in ALL_TABLES {
+            let count: i64 =
+                self.conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table};"), [], |row| {
+                        row.get(0)
+                    })?;
+            table_counts.insert(table.to_string(), count.max(0) as u64);
+        }
+        Ok(DbStatus {
+            path: self.path.clone(),
+            journal_mode,
+            schema_version,
+            integrity_ok,
+            recovered_from_corrupt: self.recovered_from_corrupt,
+            table_counts,
+        })
+    }
+
+    /// Fast status snapshot for daemon IPC polling (`PRAGMA quick_check` + table counts,
+    /// avoiding multi-second full B-tree `PRAGMA integrity_check` on large databases).
+    pub fn status_lightweight(&self) -> Result<DbStatus> {
+        let journal_mode = self.journal_mode()?;
+        let schema_version = self.schema_version()?;
+        let quick: String = self
+            .conn
+            .query_row("PRAGMA quick_check(1);", [], |row| row.get(0))?;
+        let integrity_ok = quick.eq_ignore_ascii_case("ok");
         let mut table_counts = BTreeMap::new();
         for &table in ALL_TABLES {
             let count: i64 =
@@ -618,6 +675,111 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Atomically remove all `project_links` for `project_root`, decrement corresponding
+    /// `blobs.refcount` values, and optionally record a `quarantine` row or remove the
+    /// `projects` row — all inside a single SQLite `BEGIN IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_project_delete_tx(
+        &mut self,
+        project_root: &Path,
+        quarantine_path: Option<&Path>,
+        bytes: u64,
+        now_secs: u64,
+        expires_at: u64,
+        manifest_json: Option<&str>,
+    ) -> Result<Vec<(String, u64)>> {
+        let root_str = project_root.to_string_lossy().to_string();
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let pid: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM projects WHERE root_path = ?1;",
+                [&root_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let mut decremented: Vec<(String, u64)> = Vec::new();
+        if let Some(pid) = pid {
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT sha256, COUNT(*) FROM project_links WHERE project_id = ?1 GROUP BY sha256;",
+                )?;
+                let rows = stmt.query_map([pid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                })?;
+                for row in rows {
+                    decremented.push(row?);
+                }
+            }
+
+            tx.execute("DELETE FROM project_links WHERE project_id = ?1;", [pid])?;
+
+            for (sha, count) in &decremented {
+                tx.execute(
+                    "UPDATE blobs SET refcount = MAX(0, refcount - ?2) WHERE sha256 = ?1;",
+                    rusqlite::params![sha.to_ascii_lowercase(), *count as i64],
+                )?;
+            }
+
+            if let Some(qpath) = quarantine_path {
+                if let Some(mj) = manifest_json {
+                    tx.execute(
+                        "INSERT INTO prune_manifests (project_id, created_at, restored_at, manifest_json)
+                         VALUES (?1, ?2, NULL, ?3);",
+                        rusqlite::params![pid, now_secs as i64, mj],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO quarantine (project_id, original_path, quarantine_path, bytes, created_at, expires_at, restored_at, purged_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL);",
+                    rusqlite::params![
+                        pid,
+                        root_str,
+                        qpath.to_string_lossy().to_string(),
+                        bytes as i64,
+                        now_secs as i64,
+                        expires_at as i64,
+                    ],
+                )?;
+                // Mark excluded so it is not surfaced as an active indexed project while quarantined.
+                tx.execute("UPDATE projects SET is_excluded = 1 WHERE id = ?1;", [pid])?;
+            } else {
+                tx.execute("DELETE FROM projects WHERE id = ?1;", [pid])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(decremented)
+    }
+
+    /// List active (unrestored, unpurged) project-level quarantine entries.
+    pub fn list_active_quarantine_rows(&self) -> Result<Vec<QuarantineDbRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, original_path, quarantine_path, bytes, expires_at
+             FROM quarantine
+             WHERE purged_at IS NULL AND restored_at IS NULL
+             ORDER BY created_at DESC;",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(QuarantineDbRow {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                original_path: PathBuf::from(r.get::<_, String>(2)?),
+                quarantine_path: PathBuf::from(r.get::<_, String>(3)?),
+                bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                expires_at: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Persist a prune manifest row BEFORE quarantine rename occurs.
     pub fn insert_prune_manifest(
         &self,
@@ -829,6 +991,42 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Fast aggregate summary for GUI/CLI overview (`total_blob_bytes`, `total_links`,
+    /// and per-project `(link_count, link_bytes)` keyed by `root_path`).
+    pub fn load_gui_store_summary(&self) -> Result<GuiStoreSummary> {
+        let store_bytes: i64 =
+            self.conn
+                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs;", [], |r| {
+                    r.get(0)
+                })?;
+        let total_links: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM project_links;", [], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT p.root_path, COUNT(*), COALESCE(SUM(pl.size), 0)
+             FROM project_links pl
+             JOIN projects p ON p.id = pl.project_id
+             GROUP BY pl.project_id;",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        })?;
+        let mut per_project = BTreeMap::new();
+        for row in rows {
+            let (root, cnt, bytes) = row?;
+            per_project.insert(root, (cnt, bytes));
+        }
+        Ok(GuiStoreSummary {
+            store_allocated_bytes: store_bytes.max(0) as u64,
+            already_shared_paths: total_links.max(0) as u64,
+            linked_projects: per_project,
+        })
+    }
+
     /// Load all previously known project roots under `scan_root` and the latest
     /// incremental cursor from `scans`.
     pub fn load_incremental_state(
@@ -991,8 +1189,6 @@ fn try_open_and_verify(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))?;
 
-    // Check integrity before mutating journal_mode if the file already exists
-    // and contains data so corrupt bytes are caught immediately.
     let existing_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if existing_len > 0 {
         let check: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
@@ -1010,13 +1206,14 @@ fn try_open_and_verify(path: &Path) -> Result<Connection> {
          PRAGMA foreign_keys = ON;",
     )?;
 
-    // Post-open integrity check confirming the live DB is healthy.
-    let post_check: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
-    if !post_check.eq_ignore_ascii_case("ok") {
-        return Err(CleanerError::Database(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-            Some(format!("post-WAL integrity_check failed: {post_check}")),
-        )));
+    if existing_len == 0 {
+        let post_check: String = conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+        if !post_check.eq_ignore_ascii_case("ok") {
+            return Err(CleanerError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                Some(format!("post-WAL integrity_check failed: {post_check}")),
+            )));
+        }
     }
 
     Ok(conn)

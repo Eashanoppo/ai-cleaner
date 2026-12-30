@@ -19,19 +19,27 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::fs_identity::is_self_excluded;
+use crate::fs_identity::{is_cloud_placeholder, is_reparse_or_symlink, is_self_excluded};
 use crate::lock::unix_now_secs;
 use crate::long_path::{strip_extended_prefix, to_extended_path};
 use crate::metrics;
 
+/// Weight for project manifest presence (strongest indicator).
+pub const WEIGHT_MANIFEST: f64 = 0.35;
+/// Weight for `README.md` presence (strong indicator).
+pub const WEIGHT_README: f64 = 0.15;
+/// Weight for structured `src/` / `app/` / `lib/` / `tests/` directory (strong indicator).
+pub const WEIGHT_STRUCTURE_DIR: f64 = 0.15;
 /// Weight for source-file count signal.
-pub const WEIGHT_SOURCE_FILES: f64 = 0.35;
+pub const WEIGHT_SOURCE_FILES: f64 = 0.25;
 /// Weight for recency of newest edit signal.
-pub const WEIGHT_RECENCY: f64 = 0.30;
+pub const WEIGHT_RECENCY: f64 = 0.20;
 /// Weight for real `.env` file presence signal.
 pub const WEIGHT_ENV_FILE: f64 = 0.20;
 /// Weight for real lockfile presence signal.
 pub const WEIGHT_LOCKFILE: f64 = 0.15;
+/// Weight for `.gitignore` present without `.git` initialized.
+pub const WEIGHT_GITIGNORE_NO_GIT: f64 = 0.10;
 
 /// Minimum number of active signals required before surfacing an untracked project.
 pub const MIN_REQUIRED_SIGNALS: usize = 2;
@@ -84,9 +92,31 @@ const LOCKFILES: &[&str] = &[
     "go.sum",
 ];
 
-/// Detailed breakdown of the four real risk signals for one untracked project.
+/// Project manifests recognized as strong untracked-project signals.
+const PROJECT_MANIFESTS: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "requirements.txt",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+    "composer.json",
+    "mix.exs",
+];
+
+/// Structured project subdirectories recognized as strong signals.
+const STRUCTURE_DIRS: &[&str] = &["src", "app", "lib", "tests"];
+
+/// Detailed breakdown of real signals for one untracked project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UntrackedSignals {
+    pub manifests: Vec<String>,
+    pub has_readme: bool,
+    pub structure_dirs: Vec<String>,
+    pub has_gitignore_without_git: bool,
     pub source_file_count: u64,
     pub source_score: f64,
     pub newest_edit_unix: u64,
@@ -99,12 +129,13 @@ pub struct UntrackedSignals {
     pub signals_present: usize,
 }
 
-/// Risk-scored untracked project entry.
+/// Risk-scored untracked project entry with human-readable explanation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UntrackedProjectEntry {
     pub root_path: PathBuf,
     pub risk_score: f64,
     pub allocated_bytes: u64,
+    pub reason: String,
     pub signals: UntrackedSignals,
 }
 
@@ -160,17 +191,44 @@ pub fn score_untracked_project(
     let mut newest_edit_unix: u64 = 0;
     let mut env_files: Vec<String> = Vec::new();
     let mut lockfile: Option<String> = None;
+    let mut manifests: Vec<String> = Vec::new();
+    let mut has_readme = false;
+    let mut structure_dirs: Vec<String> = Vec::new();
+    let mut has_gitignore_without_git = false;
 
-    // Check top-level entries for real lockfile and `.env*` files.
+    // Check top-level entries for manifests, README, src/app/lib/tests, .gitignore, lockfile, `.env*`.
     if let Ok(rd) = fs::read_dir(&ext_root) {
         for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
             };
-            if !ft.is_file() {
+            if is_reparse_or_symlink(&meta) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if meta.is_dir() {
+                if STRUCTURE_DIRS.iter().any(|d| lower == *d) {
+                    structure_dirs.push(name);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if PROJECT_MANIFESTS
+                .iter()
+                .any(|m| name.eq_ignore_ascii_case(m))
+                || lower.ends_with(".csproj")
+            {
+                manifests.push(name.clone());
+            }
+            if lower == "readme.md" || lower == "readme" || lower == "readme.txt" {
+                has_readme = true;
+            }
+            if lower == ".gitignore" {
+                has_gitignore_without_git = true;
+            }
             if is_real_env_file(&name) {
                 env_files.push(name.clone());
             }
@@ -179,6 +237,8 @@ pub fn score_untracked_project(
             }
         }
     }
+    manifests.sort();
+    structure_dirs.sort();
     env_files.sort();
 
     let mut allocated_bytes: u64 = 0;
@@ -188,6 +248,11 @@ pub fn score_untracked_project(
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;
+            }
+            if let Ok(meta) = fs::symlink_metadata(e.path()) {
+                if is_reparse_or_symlink(&meta) {
+                    return false;
+                }
             }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy().to_ascii_lowercase();
@@ -203,7 +268,7 @@ pub fn score_untracked_project(
         let Ok(meta) = fs::symlink_metadata(p) else {
             continue;
         };
-        if !meta.is_file() {
+        if is_reparse_or_symlink(&meta) || is_cloud_placeholder(&meta) || !meta.is_file() {
             continue;
         }
 
@@ -234,9 +299,35 @@ pub fn score_untracked_project(
     };
 
     let mut signals_present: usize = 0;
+    let mut reason_parts: Vec<String> = vec!["no .git repository".to_string()];
+
+    let manifest_score = if !manifests.is_empty() {
+        signals_present += 1;
+        reason_parts.push(format!("manifest: {}", manifests.join(", ")));
+        WEIGHT_MANIFEST
+    } else {
+        0.0
+    };
+
+    let readme_score = if has_readme {
+        signals_present += 1;
+        reason_parts.push("README present".to_string());
+        WEIGHT_README
+    } else {
+        0.0
+    };
+
+    let structure_score = if !structure_dirs.is_empty() {
+        signals_present += 1;
+        reason_parts.push(format!("{} dir", structure_dirs.join("/")));
+        WEIGHT_STRUCTURE_DIR
+    } else {
+        0.0
+    };
 
     let source_score = if source_file_count > 0 {
         signals_present += 1;
+        reason_parts.push(format!("{source_file_count} source files"));
         WEIGHT_SOURCE_FILES * ((source_file_count as f64) / SOURCE_FILE_SATURATION).min(1.0)
     } else {
         0.0
@@ -245,6 +336,12 @@ pub fn score_untracked_project(
     let recency_score = match newest_edit_age_days {
         Some(age_days) if age_days <= RECENCY_WINDOW_DAYS => {
             signals_present += 1;
+            let days_rounded = age_days.round() as u64;
+            if days_rounded == 0 {
+                reason_parts.push("modified today".to_string());
+            } else {
+                reason_parts.push(format!("modified {days_rounded} days ago"));
+            }
             WEIGHT_RECENCY * (1.0 - (age_days / RECENCY_WINDOW_DAYS)).clamp(0.0, 1.0)
         }
         _ => 0.0,
@@ -252,14 +349,24 @@ pub fn score_untracked_project(
 
     let env_score = if !env_files.is_empty() {
         signals_present += 1;
+        reason_parts.push(format!("env: {}", env_files.join(", ")));
         WEIGHT_ENV_FILE
     } else {
         0.0
     };
 
-    let lockfile_score = if lockfile.is_some() {
+    let lockfile_score = if let Some(ref lf) = lockfile {
         signals_present += 1;
+        reason_parts.push(format!("lockfile: {lf}"));
         WEIGHT_LOCKFILE
+    } else {
+        0.0
+    };
+
+    let gitignore_score = if has_gitignore_without_git {
+        signals_present += 1;
+        reason_parts.push(".gitignore without .git".to_string());
+        WEIGHT_GITIGNORE_NO_GIT
     } else {
         0.0
     };
@@ -268,14 +375,28 @@ pub fn score_untracked_project(
         return None;
     }
 
-    let total_score =
-        ((source_score + recency_score + env_score + lockfile_score) * 1000.0).round() / 1000.0;
+    let total_score = ((manifest_score
+        + readme_score
+        + structure_score
+        + source_score
+        + recency_score
+        + env_score
+        + lockfile_score
+        + gitignore_score)
+        * 1000.0)
+        .round()
+        / 1000.0;
 
     Some(UntrackedProjectEntry {
         root_path: strip_extended_prefix(root_path),
         risk_score: total_score.clamp(0.0, 1.0),
         allocated_bytes,
+        reason: reason_parts.join("; "),
         signals: UntrackedSignals {
+            manifests,
+            has_readme,
+            structure_dirs,
+            has_gitignore_without_git,
             source_file_count,
             source_score: round3(source_score),
             newest_edit_unix,

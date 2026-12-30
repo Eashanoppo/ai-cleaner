@@ -37,7 +37,7 @@ cargo run --locked -p ai-cleaner-cli -- scan .
 cargo run --locked -p ai-cleaner-cli -- status --share
 ```
 
-See [docs/SECURITY-THREAT-MODEL.md](docs/SECURITY-THREAT-MODEL.md), [docs/QUALITY-GATES.md](docs/QUALITY-GATES.md), [docs/AV-EXCLUSIONS.md](docs/AV-EXCLUSIONS.md), and [docs/RELEASE.md](docs/RELEASE.md) for architecture, threat model, and signing details.
+See [docs/USER-MANUAL.md](docs/USER-MANUAL.md), [docs/SECURITY-THREAT-MODEL.md](docs/SECURITY-THREAT-MODEL.md), [docs/QUALITY-GATES.md](docs/QUALITY-GATES.md), [docs/AV-EXCLUSIONS.md](docs/AV-EXCLUSIONS.md), and [docs/RELEASE.md](docs/RELEASE.md) for usage, architecture, threat model, and signing details.
 
 ---
 

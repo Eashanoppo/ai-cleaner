@@ -22,7 +22,11 @@ use ai_cleaner_core::cache::sweep_caches;
 use ai_cleaner_core::config::{AppPaths, Config};
 use ai_cleaner_core::db::{IndexDb, IndexedProjectRow};
 use ai_cleaner_core::dedupe::{
-    resolve_dedupe_targets, run_dedupe_project, undo_batch, verify_and_repair_links,
+    inspect_project_packages, resolve_dedupe_targets, run_dedupe_project,
+    summarize_project_libraries, undo_batch, verify_and_repair_links,
+};
+use ai_cleaner_core::delete_project::{
+    delete_project_transactional, preview_delete_project, ProjectDeleteMode,
 };
 use ai_cleaner_core::duplicates::{
     detect_duplicates, estimate_reclaimable_npm_allocated, DuplicateCandidate,
@@ -33,6 +37,7 @@ use ai_cleaner_core::env_setup::{
     resolve_user_shell_profile, revert_env_changes, EnvSetupReport,
 };
 use ai_cleaner_core::error::CleanerError;
+use ai_cleaner_core::exclusions::{build_default_exclusion_rules, preview_drive_scan_exclusions};
 use ai_cleaner_core::fs_identity;
 use ai_cleaner_core::git::auth::{
     delete_token_from_keychain, load_token_from_keychain, minimum_oauth_scopes, poll_device_flow,
@@ -53,16 +58,17 @@ use ai_cleaner_core::ports::{
 use ai_cleaner_core::prune::{gc_quarantine, prune_project, wake_project, DEFAULT_QUARANTINE_DAYS};
 use ai_cleaner_core::repos::{inspect_git_repo, strip_url_credentials};
 use ai_cleaner_core::scanner::{
-    run_scan, ScanMode, ScanReport, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH,
+    run_multi_root_scan, run_scan, ScanMode, ScanReport, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH,
 };
 use ai_cleaner_core::share::ShareRedactor;
 use ai_cleaner_core::store::{discover_stores, ContentStore};
 use ai_cleaner_core::sys;
 use ai_cleaner_core::untracked::score_untracked_batch;
 use ai_cleaner_gui_bridge::{
-    ConfigSnapshotDto, DbStatusDto, DoctorReportDto, ErrorDto, FilesystemDto, HashReportDto,
-    IpcRequest, IpcResponse, JsonEnvelope, LockStatusDto, PurgeReportDto, ReposReportDto,
-    SharedStatusReportDto, StatusReportDto, UntrackedReportDto,
+    ConfigSnapshotDto, DbStatusDto, DeleteProjectPreviewDto, DeleteProjectReportDto,
+    DoctorReportDto, DriveInfoDto, ErrorDto, FilesystemDto, HashReportDto, IpcRequest, IpcResponse,
+    JsonEnvelope, LockStatusDto, PackageLibraryEntryDto, ProjectLibrarySummaryDto, PurgeReportDto,
+    ReposReportDto, SharedStatusReportDto, StatusReportDto, UntrackedReportDto,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -101,6 +107,8 @@ enum Commands {
     Config,
     /// List mounted filesystems and live capabilities.
     Fs,
+    /// List all system disk drives with capacity and dedupe/reflink readiness.
+    Drives,
     /// Initialize (if needed) and inspect the single-writer SQLite index.
     Db,
     /// Inspect the single-writer lock status (and active daemon if running).
@@ -112,6 +120,15 @@ enum Commands {
         /// Root directory to scan (defaults to current working directory).
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Scan one or more specific drive roots (e.g., `--drive C:\ --drive D:\`).
+        #[arg(long = "drive")]
+        drives: Vec<PathBuf>,
+        /// Deep-scan all mounted drives with default OS/cloud exclusions enforced.
+        #[arg(long)]
+        all_drives: bool,
+        /// Show the active default exclusion rules and preflight skipped count before scanning.
+        #[arg(long)]
+        show_exclusions: bool,
         /// Force a full two-pass walk (default when neither flag is supplied).
         #[arg(long, conflicts_with = "incremental")]
         full: bool,
@@ -138,6 +155,12 @@ enum Commands {
         #[arg(long)]
         share: bool,
     },
+    /// List indexed projects from SQLite (read-only).
+    Projects {
+        /// Optional directory to scan in-memory instead of reading the index.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// List real Git repositories and credential-stripped remotes from `.git/config`.
     Repos {
         /// Optional directory to inspect directly without writing to the index.
@@ -158,6 +181,26 @@ enum Commands {
         /// Minimum content similarity percentage (0-100) for fuzzy non-Git matches.
         #[arg(long, default_value_t = DEFAULT_MIN_FUZZY_SIMILARITY)]
         min_similarity: u8,
+    },
+    /// Show two-level project library summary (or per-package `node_modules` breakdown for `--project`).
+    Libraries {
+        /// Inspect per-package `node_modules` breakdown for a specific project path.
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Safety-gated whole-project deletion (`quarantine` by default, `trash`, or typed-confirmed `permanent`).
+    DeleteProject {
+        /// Path to the project directory to delete.
+        path: PathBuf,
+        /// Deletion mode: `quarantine` (default), `trash` (OS Recycle Bin), or `permanent`.
+        #[arg(long, default_value = "quarantine")]
+        mode: String,
+        /// Confirm deletion (dry-run preview if omitted).
+        #[arg(long)]
+        yes: bool,
+        /// Typed confirmation (folder name or `DELETE`) required for `permanent` mode.
+        #[arg(long)]
+        typed_confirm: Option<String>,
     },
     /// Inspect, verify, garbage-collect, or vacuum the per-filesystem Content-Addressable Store.
     Store {
@@ -459,14 +502,34 @@ fn dispatch(cli: Cli) -> Result<u8> {
     match cli.command {
         Commands::Config => cmd_config(&paths, &loaded, cli.json),
         Commands::Fs => cmd_fs(&loaded, cli.json),
+        Commands::Drives => cmd_drives(&paths, &loaded, cli.json),
         Commands::Db => cmd_db(&paths, &loaded, cli.json),
         Commands::Lock => cmd_lock(&paths, &loaded, cli.json),
         Commands::Doctor => cmd_doctor(&paths, &loaded, cli.json),
         Commands::Scan {
             path,
+            drives,
+            all_drives,
+            show_exclusions,
             full: _,
             incremental,
-        } => cmd_scan(&paths, &loaded, path, incremental, cli.json),
+        } => cmd_scan(
+            &paths,
+            &loaded,
+            path,
+            drives,
+            all_drives,
+            show_exclusions,
+            incremental,
+            cli.json,
+        ),
+        Commands::Libraries { project } => cmd_libraries(&paths, &loaded, project, cli.json),
+        Commands::DeleteProject {
+            path,
+            mode,
+            yes,
+            typed_confirm,
+        } => cmd_delete_project(&paths, &loaded, &path, &mode, yes, typed_confirm, cli.json),
         Commands::Hash {
             path,
             thorough,
@@ -477,6 +540,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
             Ok(EXIT_SUCCESS)
         }
         Commands::Status { share } => cmd_status(&paths, &loaded, share, cli.json),
+        Commands::Projects { path } => cmd_projects(&paths, &loaded, path, cli.json),
         Commands::Repos { path } => cmd_repos(&paths, &loaded, path, cli.json),
         Commands::Untracked { path } => cmd_untracked(&paths, &loaded, path, cli.json),
         Commands::Duplicates {
@@ -891,17 +955,138 @@ fn cmd_purge(
     Ok(EXIT_SUCCESS)
 }
 
+fn cmd_drives(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    json: bool,
+) -> Result<u8> {
+    let store_root = loaded.config.resolve_store_root(paths);
+    let drives: Vec<DriveInfoDto> = fs_identity::list_drives(Some(&store_root));
+    if json {
+        let env = JsonEnvelope::new("drives", drives, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if drives.is_empty() {
+        println!("No mounted disk drives reported by the operating system.");
+    } else {
+        println!("System Disk Drives ({}):", drives.len());
+        for d in drives {
+            println!(
+                "  {:<24} fs={:<8} total={}  avail={}  badge={:?}  {}",
+                d.name,
+                d.fs_kind,
+                metrics::format_bytes(d.total_bytes),
+                metrics::format_bytes(d.available_bytes),
+                d.capability_badge,
+                d.capability_summary
+            );
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_scan(
     paths: &AppPaths,
     loaded: &ai_cleaner_core::config::LoadedConfig,
     path_arg: Option<PathBuf>,
+    drive_args: Vec<PathBuf>,
+    all_drives: bool,
+    show_exclusions: bool,
     incremental: bool,
     json: bool,
 ) -> Result<u8> {
+    let rules = build_default_exclusion_rules(&loaded.config, Some(paths));
+    if show_exclusions && !json {
+        println!("Active Default Scan Exclusions ({}):", rules.len());
+        for r in &rules {
+            let state = if r.enabled { "ON " } else { "OFF" };
+            println!("  [{state}] {:<36} — {}", r.label, r.reason);
+        }
+    }
+
+    if all_drives || !drive_args.is_empty() {
+        let targets: Vec<PathBuf> = if all_drives {
+            fs_identity::list_drives(None)
+                .into_iter()
+                .map(|d| d.mount_point)
+                .collect()
+        } else {
+            drive_args
+        };
+        if !json {
+            for t in &targets {
+                let pf = preview_drive_scan_exclusions(t, &rules);
+                if let Some(w) = pf.warning {
+                    eprintln!("WARNING: {w}");
+                }
+            }
+        }
+        let _writer_lock = WriterLock::acquire(&paths.lock_file)?;
+        let mut db = IndexDb::open(&paths.db_file)?;
+        let store_root = loaded.config.resolve_store_root(paths);
+        let excluded_roots = vec![paths.data_dir.clone(), paths.config_dir.clone(), store_root];
+        let cancel = AtomicBool::new(false);
+        let mode = if incremental {
+            ScanMode::Incremental
+        } else {
+            ScanMode::Full
+        };
+        let multi = run_multi_root_scan(
+            &targets,
+            mode,
+            DEFAULT_DISCOVERY_MAX_DEPTH,
+            &loaded.config,
+            &excluded_roots,
+            None,
+            &cancel,
+            |root, progress| {
+                if !json {
+                    let eta_str = match progress.eta_seconds {
+                        Some(s) => format!("{s:.1}s"),
+                        None => "?".to_string(),
+                    };
+                    eprint!(
+                        "\r[{} | {}/{}] {} files | ETA {}   ",
+                        root.display(),
+                        progress.projects_done,
+                        progress.projects_total,
+                        progress.files_processed,
+                        eta_str
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            },
+        )?;
+        if !json {
+            eprintln!();
+        }
+        for rep in &multi.reports {
+            db.record_scan_report(rep)?;
+        }
+        if json {
+            let env = JsonEnvelope::new("scan", multi, collect_config_warnings(loaded));
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!(
+                "Scanned {} drive(s)/root(s): {} projects found ({} allocated)",
+                multi.reports.len(),
+                multi.total_projects,
+                metrics::format_bytes(multi.total_allocated_bytes)
+            );
+        }
+        return Ok(EXIT_SUCCESS);
+    }
+
     let scan_root = match path_arg {
         Some(p) => p,
         None => std::env::current_dir().context("failed to determine current working directory")?,
     };
+    if !json {
+        let pf = preview_drive_scan_exclusions(&scan_root, &rules);
+        if let Some(w) = pf.warning {
+            eprintln!("WARNING: {w}");
+        }
+    }
 
     let mode = if incremental {
         ScanMode::Incremental
@@ -1104,7 +1289,7 @@ fn load_projects_readonly(
         return Ok((Vec::new(), false, 0));
     }
 
-    let db = IndexDb::open(&paths.db_file)?;
+    let db = IndexDb::open_readonly_fast(&paths.db_file)?;
     let rows = db.load_indexed_projects()?;
     let scans = db.scan_count()?;
     Ok((rows, true, scans))
@@ -1139,6 +1324,64 @@ fn measure_store_allocated_bytes(store_root: &Path) -> (u64, bool) {
     }
     let (space, _count) = metrics::measure_tree_space(store_root);
     (space.unique_inode_bytes, true)
+}
+
+fn cmd_projects(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path: Option<PathBuf>,
+    json: bool,
+) -> Result<u8> {
+    let (rows, index_initialized, scan_count) =
+        load_projects_readonly(paths, loaded, path.as_deref())?;
+    let warnings = collect_config_warnings(loaded);
+
+    let summary = if path.is_none() && index_initialized && paths.db_file.exists() {
+        IndexDb::open_readonly_fast(&paths.db_file)
+            .and_then(|db| db.load_gui_store_summary())
+            .unwrap_or_default()
+    } else {
+        ai_cleaner_core::db::GuiStoreSummary::default()
+    };
+
+    if json {
+        let linked_json: std::collections::BTreeMap<String, serde_json::Value> = summary
+            .linked_projects
+            .into_iter()
+            .map(|(k, (cnt, bytes))| {
+                (
+                    k,
+                    serde_json::json!({ "link_count": cnt, "link_bytes": bytes }),
+                )
+            })
+            .collect();
+        let dto = serde_json::json!({
+            "projects": rows,
+            "index_initialized": index_initialized,
+            "scan_count": scan_count,
+            "store_allocated_bytes": summary.store_allocated_bytes,
+            "already_shared_paths": summary.already_shared_paths,
+            "linked_projects": linked_json,
+        });
+        let env = JsonEnvelope::new("projects", dto, warnings);
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else if rows.is_empty() {
+        println!("No indexed projects found. Run `ai-cleaner scan --path <dir>` first.");
+    } else {
+        println!("Indexed projects ({}, {} scan(s)):", rows.len(), scan_count);
+        for row in &rows {
+            let eco = row.ecosystem.as_deref().unwrap_or("unknown");
+            println!(
+                "  {} [{} | alloc={} B | files={}]",
+                row.root_path.display(),
+                eco,
+                row.allocated_bytes,
+                row.file_count
+            );
+        }
+    }
+
+    Ok(EXIT_SUCCESS)
 }
 
 fn cmd_status(
@@ -1527,6 +1770,7 @@ fn cmd_untracked(
                 metrics::format_bytes(p.allocated_bytes),
                 p.root_path.display()
             );
+            println!("    reason: {}", p.reason);
             println!(
                 "    src={} ({:.3})  recency={} ({:.3})  env={} ({:.3})  lockfile={} ({:.3})",
                 p.signals.source_file_count,
@@ -1575,13 +1819,19 @@ fn cmd_duplicates(
             println!("\nExact Git clones ({}):", report.exact_git_clones.len());
             for g in &report.exact_git_clones {
                 let remote = g.remote_url_tiebreak.as_deref().unwrap_or("none");
+                let drive_note = if g.spans_multiple_drives {
+                    " [DIFFERENT DRIVE — cannot be hard-linked; deletion decision only]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  root_sha={}  remote={}  reclaimable={} ({})  already_shared={}",
+                    "  root_sha={}  remote={}  reclaimable={} ({})  already_shared={}{}",
                     g.root_commit_sha,
                     remote,
                     g.reclaimable_allocated_bytes,
                     metrics::format_bytes(g.reclaimable_allocated_bytes),
-                    g.already_shared_paths
+                    g.already_shared_paths,
+                    drive_note
                 );
                 for p in &g.paths {
                     println!("    - {}", p.display());
@@ -1597,14 +1847,20 @@ fn cmd_duplicates(
                 report.fuzzy_duplicates.len()
             );
             for m in &report.fuzzy_duplicates {
+                let drive_note = if m.spans_multiple_drives {
+                    " [DIFFERENT DRIVE — cannot be hard-linked; deletion decision only]"
+                } else {
+                    ""
+                };
                 println!(
-                    "  similarity={}%  matching={}/{}  reclaimable={} ({})  already_shared={}",
+                    "  similarity={}%  matching={}/{}  reclaimable={} ({})  already_shared={}{}",
                     m.similarity,
                     m.matching_files,
                     m.union_files,
                     m.reclaimable_allocated_bytes,
                     metrics::format_bytes(m.reclaimable_allocated_bytes),
-                    m.already_shared_paths
+                    m.already_shared_paths,
+                    drive_note
                 );
                 println!("    - {}", m.path_a.display());
                 println!("    - {}", m.path_b.display());
@@ -1983,7 +2239,11 @@ fn cmd_verify(
         return Ok(EXIT_SUCCESS);
     }
 
-    let db = IndexDb::open(&paths.db_file)?;
+    let db = if repair {
+        IndexDb::open(&paths.db_file)?
+    } else {
+        IndexDb::open_readonly_fast(&paths.db_file)?
+    };
     let store_base = loaded.config.resolve_store_root(paths);
     let report = verify_and_repair_links(&db, &store_base, project.as_deref(), repair)?;
     let has_unresolved = (report.drifted_count + report.missing_count) > report.repaired_count;
@@ -3027,6 +3287,162 @@ fn draw_tui(frame: &mut Frame<'_>, snap: &TuiSnapshot) {
 
     let footer = Paragraph::new("q / Esc: quit");
     frame.render_widget(footer, chunks[3]);
+}
+
+fn cmd_libraries(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    project: Option<PathBuf>,
+    json: bool,
+) -> Result<u8> {
+    let (rows, _, _) = load_projects_readonly(paths, loaded, None)?;
+    let all_roots: Vec<PathBuf> = rows.iter().map(|r| r.root_path.clone()).collect();
+    let store_root = loaded.config.resolve_store_root(paths);
+    let db_opt = if paths.db_file.exists() {
+        IndexDb::open(&paths.db_file).ok()
+    } else {
+        None
+    };
+
+    if let Some(proj) = project {
+        let pkgs: Vec<PackageLibraryEntryDto> =
+            inspect_project_packages(&proj, &all_roots, db_opt.as_ref())?;
+        if json {
+            let env = JsonEnvelope::new("libraries", pkgs, collect_config_warnings(loaded));
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!(
+                "Packages in {}/node_modules ({}):",
+                proj.display(),
+                pkgs.len()
+            );
+            for p in pkgs {
+                println!(
+                    "  {:<32} v{:<12} {:>10}  [{:?}]",
+                    p.package_name,
+                    p.version.as_deref().unwrap_or("?"),
+                    metrics::format_bytes(p.allocated_bytes),
+                    p.status
+                );
+            }
+        }
+    } else {
+        let summaries: Vec<ProjectLibrarySummaryDto> =
+            summarize_project_libraries(&all_roots, Some(&store_root), db_opt.as_ref());
+        if json {
+            let env = JsonEnvelope::new("libraries", summaries, collect_config_warnings(loaded));
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("Project Libraries Summary ({}):", summaries.len());
+            for s in summaries {
+                println!(
+                    "  {} [{}]  node_modules={}  shared={} ({} pkgs)  unique={}  already_linked={}",
+                    s.project_root.display(),
+                    s.fs_kind,
+                    metrics::format_bytes(s.node_modules_total_bytes),
+                    metrics::format_bytes(s.shared_with_other_projects_bytes),
+                    s.shared_package_count,
+                    metrics::format_bytes(s.unique_bytes),
+                    metrics::format_bytes(s.already_linked_bytes),
+                );
+                for other in s.other_libraries {
+                    println!(
+                        "    - {} ({}) [{:?}: {}]",
+                        other.dir_name,
+                        metrics::format_bytes(other.allocated_bytes),
+                        other.handling,
+                        other.reason
+                    );
+                }
+            }
+        }
+    }
+    Ok(EXIT_SUCCESS)
+}
+
+fn cmd_delete_project(
+    paths: &AppPaths,
+    loaded: &ai_cleaner_core::config::LoadedConfig,
+    path: &Path,
+    mode_str: &str,
+    yes: bool,
+    typed_confirm: Option<String>,
+    json: bool,
+) -> Result<u8> {
+    let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+        "quarantine" => ProjectDeleteMode::Quarantine,
+        "trash" | "recycle_bin" => ProjectDeleteMode::Trash,
+        "permanent" => ProjectDeleteMode::Permanent,
+        other => {
+            anyhow::bail!("unknown delete mode '{other}' (expected quarantine|trash|permanent)")
+        }
+    };
+    let _writer_lock = WriterLock::acquire(&paths.lock_file)?;
+    let mut db = IndexDb::open(&paths.db_file)?;
+    let indexed = db.load_indexed_projects().unwrap_or_default();
+    let all_known: Vec<PathBuf> = indexed.iter().map(|r| r.root_path.clone()).collect();
+    let dup_candidates = build_duplicate_candidates(&indexed);
+    let dup_report = detect_duplicates(&dup_candidates, DEFAULT_MIN_FUZZY_SIMILARITY);
+    let store_root = loaded.config.resolve_store_root(paths);
+
+    if !yes {
+        let preview: DeleteProjectPreviewDto = preview_delete_project(
+            path,
+            &all_known,
+            Some(&dup_report),
+            Some(paths),
+            &loaded.config,
+            Some(&db),
+        )?;
+        let can_delete = preview.can_delete;
+        if json {
+            let env = JsonEnvelope::new("delete-project", preview, collect_config_warnings(loaded));
+            println!("{}", serde_json::to_string_pretty(&env)?);
+        } else {
+            println!("Delete Project Preview: {}", preview.project_root.display());
+            println!("  size: {}", metrics::format_bytes(preview.allocated_bytes));
+            println!("  can_delete: {}", preview.can_delete);
+            for b in &preview.hard_blocks {
+                println!("  BLOCKED: {}", b.message());
+            }
+            for w in &preview.warnings {
+                println!("  WARNING: {w}");
+            }
+            if preview.can_delete {
+                println!("  Pass --yes to execute ({mode:?} mode).");
+            }
+        }
+        return Ok(if can_delete {
+            EXIT_SUCCESS
+        } else {
+            EXIT_PRECONDITION
+        });
+    }
+
+    let report: DeleteProjectReportDto = delete_project_transactional(
+        path,
+        mode,
+        typed_confirm.as_deref(),
+        &all_known,
+        Some(&dup_report),
+        &store_root,
+        Some(paths),
+        &loaded.config,
+        &mut db,
+    )?;
+    if json {
+        let env = JsonEnvelope::new("delete-project", report, collect_config_warnings(loaded));
+        println!("{}", serde_json::to_string_pretty(&env)?);
+    } else {
+        println!(
+            "Deleted {} via {:?} (reclaimed {}, {} project_links decremented)",
+            report.project_root.display(),
+            report.mode,
+            metrics::format_bytes(report.allocated_bytes_reclaimed),
+            report.project_links_removed
+        );
+    }
+    Ok(EXIT_SUCCESS)
 }
 
 #[cfg(test)]

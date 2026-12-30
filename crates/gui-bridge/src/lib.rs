@@ -9,10 +9,15 @@ use std::collections::BTreeMap;
 use ai_cleaner_core::cache::CacheSweepReport;
 use ai_cleaner_core::config::{AppPaths, Config};
 use ai_cleaner_core::db::DbStatus;
-use ai_cleaner_core::dedupe::{DedupeRunReport, UndoReport, VerifyReport};
+use ai_cleaner_core::dedupe::{
+    DedupeRunReport, NonHardlinkLibraryInfo, PackageLibraryEntry, ProjectLibrarySummary,
+    UndoReport, VerifyReport,
+};
+use ai_cleaner_core::delete_project::{DeleteProjectPreview, DeleteProjectReport};
 use ai_cleaner_core::duplicates::DuplicateReport;
 use ai_cleaner_core::env_setup::EnvSetupReport;
-use ai_cleaner_core::fs_identity::{FilesystemInfo, LinkProbeOutcome};
+use ai_cleaner_core::exclusions::{DriveScanPreflight, ScanExclusionRule};
+use ai_cleaner_core::fs_identity::{DriveDescriptor, FilesystemInfo, LinkProbeOutcome};
 use ai_cleaner_core::hasher::HashSummary;
 use ai_cleaner_core::lock::LockStatus;
 use ai_cleaner_core::metrics::SpaceAccounting;
@@ -114,12 +119,43 @@ pub enum IpcRequest {
         kind: String,
         path: Option<String>,
     },
+    ScanDrives {
+        roots: Vec<String>,
+    },
+    CancelActiveJob,
+    UpdateScanSettings {
+        disabled_default_exclusions: Vec<String>,
+        custom_skip_paths: Vec<String>,
+    },
+    DeleteProject {
+        project_root: String,
+        mode: String,
+        typed_confirm: Option<String>,
+        confirmed_yes: bool,
+    },
+    EmptyProjectQuarantine {
+        typed_confirm: String,
+    },
     ApplyDedupe {
         project_root: String,
         confirmed_yes: bool,
     },
+    RunBatchDedupe {
+        project_roots: Vec<String>,
+        confirmed_yes: bool,
+    },
     ApplyPrune {
         project_root: String,
+        confirmed_yes: bool,
+    },
+    RunBatchPruneCaches {
+        project_roots: Vec<String>,
+        purge_immediately: bool,
+        confirmed_yes: bool,
+    },
+    CleanUnityLibraries {
+        project_roots: Vec<String>,
+        purge_immediately: bool,
         confirmed_yes: bool,
     },
     WakeProject {
@@ -425,6 +461,13 @@ pub type CacheSweepReportDto = CacheSweepReport;
 pub type EnvSetupReportDto = EnvSetupReport;
 pub type PortsReportDto = PortsReport;
 pub type KillReportDto = KillReport;
+pub type DriveInfoDto = DriveDescriptor;
+pub type ScanExclusionRuleDto = ScanExclusionRule;
+pub type DriveScanPreflightDto = DriveScanPreflight;
+pub type ProjectLibrarySummaryDto = ProjectLibrarySummary;
+pub type PackageLibraryEntryDto = PackageLibraryEntry;
+pub type DeleteProjectPreviewDto = DeleteProjectPreview;
+pub type DeleteProjectReportDto = DeleteProjectReport;
 
 /// Structured error envelope for `--json` output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +539,10 @@ pub struct GuiOverviewDto {
     pub store_root: String,
     pub last_scan_ts: Option<u64>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub drives: Vec<DriveInfoDto>,
+    #[serde(default)]
+    pub exclusions: Vec<ScanExclusionRuleDto>,
 }
 
 /// Row in the Dedupe preview table.
@@ -511,6 +558,18 @@ pub struct GuiDedupeRowDto {
     pub requires_yes_confirmation: bool,
     pub apply_run_number: u64,
     pub strategy: String,
+    #[serde(default)]
+    pub node_modules_total_bytes: u64,
+    #[serde(default)]
+    pub shared_with_other_projects_bytes: u64,
+    #[serde(default)]
+    pub unique_bytes: u64,
+    #[serde(default)]
+    pub shared_package_count: usize,
+    #[serde(default)]
+    pub total_package_count: usize,
+    #[serde(default)]
+    pub other_libraries: Vec<NonHardlinkLibraryInfo>,
 }
 
 /// Grouped skip reason summary for Dedupe view.
@@ -578,6 +637,38 @@ pub struct GuiGitHubReportDto {
     pub untracked: Vec<UntrackedProjectEntry>,
     pub total_repos: usize,
     pub total_untracked: usize,
+    #[serde(default)]
+    pub duplicates: DuplicateReport,
+    #[serde(default)]
+    pub quarantined_projects_count: usize,
+    #[serde(default)]
+    pub quarantined_projects_bytes: u64,
+}
+
+/// One context-aware optimization option surfaced in the GUI Dry Run Report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiDryRunOptionDto {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub trade_off: String,
+    pub savable_bytes: u64,
+    pub project_count: usize,
+    pub project_roots: Vec<String>,
+    pub recommended: bool,
+    pub safe_without_redownload: bool,
+}
+
+/// Complete post-scan Dry Run Report with situation-aware options and space math.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiDryRunReportDto {
+    pub total_capacity_bytes: u64,
+    pub current_used_bytes: u64,
+    pub current_free_bytes: u64,
+    pub project_count: usize,
+    pub options: Vec<GuiDryRunOptionDto>,
+    pub env_setup_applied: bool,
+    pub env_diff_preview: String,
 }
 
 /// Safe Track & Push preflight preview returned to the GUI wizard.

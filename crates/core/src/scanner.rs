@@ -19,9 +19,16 @@ use file_id::FileId;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::config::Config;
+use crate::config::{AppPaths, Config};
 use crate::error::{CleanerError, Result};
-use crate::fs_identity::{self, is_self_excluded, FilesystemInfo};
+use crate::exclusions::{
+    active_excluded_paths, build_default_exclusion_rules, is_excluded_entry_name,
+    is_whole_drive_root, preview_drive_scan_exclusions, ScanExclusionRule,
+};
+use crate::fs_identity::{
+    self, is_cloud_placeholder, is_path_in_canonical_exclusions, is_reparse_or_symlink,
+    precompute_canonical_exclusions, FilesystemInfo,
+};
 use crate::lock::unix_now_secs;
 use crate::long_path::{strip_extended_prefix, to_extended_path, validate_windows_path};
 use crate::metrics::{InodeKey, SpaceAccumulator};
@@ -42,6 +49,7 @@ const PASS_A_SKIP_DIRS: &[&str] = &[
     ".turbo",
     ".nuxt",
     ".svelte-kit",
+    "PackageCache",
 ];
 
 /// Scan execution mode requested by the caller.
@@ -142,12 +150,39 @@ pub struct ScanReport {
     pub skipped_too_long: u64,
     pub skipped_invalid_name: u64,
     pub skipped_cycles: u64,
+    pub skipped_cloud_placeholders: u64,
+    pub excluded_paths_applied: usize,
+    pub is_whole_drive_scan: bool,
     pub symlinks_seen: u64,
     pub symlinks_escaped: u64,
     pub issues: Vec<ScanIssue>,
     pub warnings: Vec<String>,
     pub next_cursor: Option<IncrementalCursor>,
     pub cancelled: bool,
+}
+
+/// Resumable checkpoint state for multi-drive or single-drive deep scans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanCheckpoint {
+    pub scan_id: String,
+    pub requested_roots: Vec<PathBuf>,
+    pub completed_roots: Vec<PathBuf>,
+    pub remaining_roots: Vec<PathBuf>,
+    pub started_at: u64,
+    pub updated_at: u64,
+}
+
+/// Aggregated report for a multi-drive / multi-root scan session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultiRootScanReport {
+    pub checkpoint: ScanCheckpoint,
+    pub reports: Vec<ScanReport>,
+    pub total_projects: usize,
+    pub total_apparent_bytes: u64,
+    pub total_allocated_bytes: u64,
+    pub total_unique_inode_bytes: u64,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
 }
 
 impl ScanReport {
@@ -214,16 +249,25 @@ where
         .map(|p| strip_extended_prefix(&p))
         .unwrap_or_else(|_| strip_extended_prefix(&req.scan_root));
 
+    let app_paths = AppPaths::resolve().ok();
+    let rules = build_default_exclusion_rules(req.config, app_paths.as_ref());
+    let preflight = preview_drive_scan_exclusions(&canon_root, &rules);
+
     let mut excluded = req.excluded_roots.clone();
     excluded.extend(req.config.scan.skip_paths.iter().cloned());
+    excluded.extend(active_excluded_paths(&rules));
 
     let mut warnings = Vec::new();
+    if let Some(ref w) = preflight.warning {
+        warnings.push(w.clone());
+    }
     let mut issues = Vec::new();
     let mut skipped_permission_denied = 0u64;
     let mut skipped_vanished = 0u64;
     let mut skipped_too_long = 0u64;
     let mut skipped_invalid_name = 0u64;
     let mut skipped_cycles = 0u64;
+    let mut skipped_cloud_placeholders = 0u64;
 
     // Decide full vs incremental execution honestly.
     let mut effective_mode = req.mode;
@@ -284,7 +328,10 @@ where
             req.max_depth,
             req.config.scan.max_threads,
             &excluded,
+            &rules,
             cancel,
+            &timer,
+            &mut on_progress,
             &mut issues,
             &mut skipped_permission_denied,
             &mut skipped_vanished,
@@ -341,6 +388,7 @@ where
             &mut skipped_too_long,
             &mut skipped_invalid_name,
             &mut skipped_cycles,
+            &mut skipped_cloud_placeholders,
         );
 
         total_files_seen = total_files_seen.saturating_add(measured.file_count);
@@ -380,6 +428,8 @@ where
     let elapsed_secs = timer.elapsed().as_secs_f64().max(0.000_001);
     let files_per_sec = total_files_seen as f64 / elapsed_secs;
 
+    let is_whole_drive_scan = is_whole_drive_root(&canon_root);
+
     Ok(ScanReport {
         scan_root: canon_root,
         requested_mode: req.mode,
@@ -400,6 +450,9 @@ where
         skipped_too_long,
         skipped_invalid_name,
         skipped_cycles,
+        skipped_cloud_placeholders,
+        excluded_paths_applied: preflight.excluded_path_count,
+        is_whole_drive_scan,
         symlinks_seen: total_symlinks_seen,
         symlinks_escaped: total_symlinks_escaped,
         issues,
@@ -409,21 +462,120 @@ where
     })
 }
 
+/// Run an interruptible, resumable scan across one or more drives/roots.
+///
+/// If `resume_checkpoint` is provided, already-completed roots are skipped and
+/// only `remaining_roots` are scanned.
 #[allow(clippy::too_many_arguments)]
-fn discover_roots_pass_a(
+pub fn run_multi_root_scan<F>(
+    roots: &[PathBuf],
+    mode: ScanMode,
+    max_depth: usize,
+    config: &Config,
+    excluded_roots: &[PathBuf],
+    resume_checkpoint: Option<ScanCheckpoint>,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<MultiRootScanReport>
+where
+    F: FnMut(&Path, &ScanProgress),
+{
+    let mut checkpoint = match resume_checkpoint {
+        Some(cp) => cp,
+        None => ScanCheckpoint {
+            scan_id: uuid::Uuid::new_v4().to_string(),
+            requested_roots: roots.to_vec(),
+            completed_roots: Vec::new(),
+            remaining_roots: roots.to_vec(),
+            started_at: unix_now_secs(),
+            updated_at: unix_now_secs(),
+        },
+    };
+
+    let mut reports = Vec::new();
+    let mut warnings = Vec::new();
+    let mut cancelled = false;
+
+    let pending = checkpoint.remaining_roots.clone();
+    for root in pending {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let req = ScanRequest {
+            scan_root: root.clone(),
+            mode,
+            max_depth,
+            config,
+            excluded_roots: excluded_roots.to_vec(),
+            previous_cursor: None,
+            known_project_roots: Vec::new(),
+        };
+        let report = run_scan(&req, cancel, |prog| on_progress(&root, prog))?;
+        let was_cancelled = report.cancelled;
+        warnings.extend(report.warnings.iter().cloned());
+        reports.push(report);
+        checkpoint.updated_at = unix_now_secs();
+        if was_cancelled {
+            cancelled = true;
+            break;
+        }
+        checkpoint.completed_roots.push(root.clone());
+        checkpoint.remaining_roots.retain(|r| r != &root);
+    }
+
+    let total_projects = reports.iter().map(|r| r.projects.len()).sum();
+    let total_apparent_bytes = reports.iter().map(|r| r.total_apparent_bytes).sum();
+    let total_allocated_bytes = reports.iter().map(|r| r.total_allocated_bytes).sum();
+    let total_unique_inode_bytes = reports.iter().map(|r| r.total_unique_inode_bytes).sum();
+
+    Ok(MultiRootScanReport {
+        checkpoint,
+        reports,
+        total_projects,
+        total_apparent_bytes,
+        total_allocated_bytes,
+        total_unique_inode_bytes,
+        cancelled,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discover_roots_pass_a<F>(
     scan_root: &Path,
     max_depth: usize,
     max_threads: usize,
     excluded: &[PathBuf],
+    rules: &[ScanExclusionRule],
     cancel: &AtomicBool,
+    timer: &Instant,
+    on_progress: &mut F,
     issues: &mut Vec<ScanIssue>,
     skipped_perm: &mut u64,
     skipped_vanished: &mut u64,
     skipped_long: &mut u64,
     skipped_invalid: &mut u64,
-) -> Vec<DiscoveredRoot> {
+) -> Vec<DiscoveredRoot>
+where
+    F: FnMut(&ScanProgress),
+{
     let ext_scan_root = to_extended_path(scan_root);
-    let excluded_owned = excluded.to_vec();
+    // Canonicalize excluded roots ONCE before walking (eliminates 15-20 OS syscalls per dir).
+    let canon_excluded = precompute_canonical_exclusions(excluded);
+    let excluded_owned = canon_excluded.clone();
+    let rules_owned = rules.to_vec();
+
+    // Emit initial discover heartbeat immediately so the UI shows activity right away.
+    on_progress(&ScanProgress {
+        phase: "discover".to_string(),
+        projects_done: 0,
+        projects_total: 0,
+        files_processed: 0,
+        apparent_bytes: 0,
+        files_per_sec: 0.0,
+        eta_seconds: None,
+    });
 
     let parallelism = if max_threads == 0 {
         jwalk::Parallelism::RayonDefaultPool {
@@ -438,21 +590,37 @@ fn discover_roots_pass_a(
         .follow_links(false)
         .skip_hidden(false)
         .parallelism(parallelism)
-        .process_read_dir(move |_depth, _path, _read_dir_state, children| {
+        .process_read_dir(move |_depth, parent_path, _read_dir_state, children| {
+            let parent_is_unity = parent_path.join("ProjectSettings").is_dir();
             children.retain(|res| match res {
                 Ok(entry) => {
-                    if !entry.file_type().is_dir() {
+                    if !entry.file_type().is_dir() || entry.file_type().is_symlink() {
                         return false;
                     }
                     let name = entry.file_name().to_string_lossy();
+                    if parent_is_unity && name.eq_ignore_ascii_case("Library") {
+                        return false;
+                    }
                     if PASS_A_SKIP_DIRS
                         .iter()
                         .any(|skip| name.eq_ignore_ascii_case(skip))
                     {
                         return false;
                     }
+                    if is_excluded_entry_name(&name, &rules_owned) {
+                        return false;
+                    }
                     let clean_path = strip_extended_prefix(&entry.path());
-                    !is_self_excluded(&clean_path, &excluded_owned)
+                    if is_path_in_canonical_exclusions(&clean_path, &excluded_owned) {
+                        return false;
+                    }
+                    // Never descend into Windows NTFS junctions / reparse points.
+                    if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                        if is_reparse_or_symlink(&meta) {
+                            return false;
+                        }
+                    }
+                    true
                 }
                 Err(_) => true,
             });
@@ -460,6 +628,8 @@ fn discover_roots_pass_a(
 
     let mut raw_roots: Vec<DiscoveredRoot> = Vec::new();
     let mut visited_dirs: HashSet<(String, u64)> = HashSet::new();
+    let mut dirs_seen: u64 = 0;
+    let mut last_emit = Instant::now();
 
     for item in walker {
         if cancel.load(Ordering::Relaxed) {
@@ -473,6 +643,21 @@ fn discover_roots_pass_a(
             }
         };
 
+        dirs_seen += 1;
+        if last_emit.elapsed().as_millis() >= 200 || dirs_seen.is_multiple_of(500) {
+            let elapsed_secs = timer.elapsed().as_secs_f64().max(0.000_001);
+            on_progress(&ScanProgress {
+                phase: "discover".to_string(),
+                projects_done: raw_roots.len(),
+                projects_total: 0,
+                files_processed: dirs_seen,
+                apparent_bytes: 0,
+                files_per_sec: dirs_seen as f64 / elapsed_secs,
+                eta_seconds: None,
+            });
+            last_emit = Instant::now();
+        }
+
         let clean_path = strip_extended_prefix(&entry.path());
         if let Err(issue) = validate_windows_path(&clean_path) {
             *skipped_invalid += 1;
@@ -484,7 +669,8 @@ fn discover_roots_pass_a(
             continue;
         }
 
-        if is_self_excluded(&clean_path, excluded) {
+        // Fast zero-syscall check (already filtered in process_read_dir, kept for root itself).
+        if is_path_in_canonical_exclusions(&clean_path, &canon_excluded) {
             continue;
         }
 
@@ -628,6 +814,13 @@ fn classify_project_dir(dir: &Path, scan_root: &Path) -> Option<DiscoveredRoot> 
         ecosystem = Some("php");
     } else if has_file("Gemfile") {
         ecosystem = Some("ruby");
+    } else if ext_dir
+        .join("ProjectSettings")
+        .join("ProjectVersion.txt")
+        .is_file()
+        && has_file("Assets")
+    {
+        ecosystem = Some("unity");
     }
 
     // Also surface standalone ghost/orphan python venvs inside a folder.
@@ -832,6 +1025,7 @@ fn measure_project_pass_b(
     skipped_long: &mut u64,
     skipped_invalid: &mut u64,
     skipped_cycles: &mut u64,
+    skipped_cloud_placeholders: &mut u64,
 ) -> ProjectRecord {
     let ext_root = to_extended_path(&root.path);
     let mut project_space = SpaceAccumulator::new();
@@ -886,33 +1080,44 @@ fn measure_project_pass_b(
             }
         };
 
-        // Symlink policy: never follow while sizing, record as link, detect scan-root escape.
-        if meta.file_type().is_symlink() {
+        // Symlink & reparse-point policy: never follow junctions or symlinks while sizing.
+        if is_reparse_or_symlink(&meta) {
             symlinks_seen += 1;
-            if let Ok(target) = fs::read_link(entry_ext_path) {
-                let resolved = if target.is_absolute() {
-                    strip_extended_prefix(&target)
-                } else {
-                    display_path
-                        .parent()
-                        .map(|p| p.join(&target))
-                        .unwrap_or(target)
-                };
-                if let Ok(canon_target) = fs::canonicalize(to_extended_path(&resolved)) {
-                    let clean_target = strip_extended_prefix(&canon_target);
-                    if !clean_target.starts_with(scan_root) {
-                        symlinks_escaped += 1;
-                        issues.push(ScanIssue {
-                            path: display_path,
-                            kind: ScanIssueKind::SymlinkEscape,
-                            message: format!(
-                                "symlink target escapes scan root: {}",
-                                clean_target.display()
-                            ),
-                        });
+            if meta.is_dir() {
+                walker.skip_current_dir();
+            }
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(entry_ext_path) {
+                    let resolved = if target.is_absolute() {
+                        strip_extended_prefix(&target)
+                    } else {
+                        display_path
+                            .parent()
+                            .map(|p| p.join(&target))
+                            .unwrap_or(target)
+                    };
+                    if let Ok(canon_target) = fs::canonicalize(to_extended_path(&resolved)) {
+                        let clean_target = strip_extended_prefix(&canon_target);
+                        if !clean_target.starts_with(scan_root) {
+                            symlinks_escaped += 1;
+                            issues.push(ScanIssue {
+                                path: display_path,
+                                kind: ScanIssueKind::SymlinkEscape,
+                                message: format!(
+                                    "symlink target escapes scan root: {}",
+                                    clean_target.display()
+                                ),
+                            });
+                        }
                     }
                 }
             }
+            continue;
+        }
+
+        // Never open, read, or hydrate cloud placeholder files (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS).
+        if is_cloud_placeholder(&meta) {
+            *skipped_cloud_placeholders += 1;
             continue;
         }
 

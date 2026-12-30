@@ -2004,3 +2004,119 @@ pub fn rename_durable(src: &Path, dst: &Path) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+/// Move a file or directory to the OS Recycle Bin / Trash.
+///
+/// - Windows: `SHFileOperationW` (`FO_DELETE` with `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT`).
+/// - macOS: atomic/unique move into `$HOME/.Trash`.
+/// - Linux/other Unix: FreeDesktop Trash (`$XDG_DATA_HOME/Trash/files` + `info/*.trashinfo`).
+pub fn move_to_os_trash(path: &Path) -> std::io::Result<()> {
+    let clean = crate::long_path::strip_extended_prefix(path);
+    if !crate::long_path::to_extended_path(&clean).exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("path does not exist: {}", clean.display()),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            FO_DELETE, SHFILEOPSTRUCTW,
+        };
+
+        // SHFileOperationW rejects `\\?\` extended prefixes and requires a double-NUL terminated UTF-16 list.
+        let mut from_wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+        from_wide.push(0);
+        from_wide.push(0);
+
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: std::ptr::null_mut(),
+            wFunc: FO_DELETE,
+            pFrom: from_wide.as_ptr(),
+            pTo: std::ptr::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+            fAnyOperationsAborted: 0,
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: std::ptr::null(),
+        };
+
+        // SAFETY: `from_wide` is double-NUL-terminated UTF-16 and lives for the entire `SHFileOperationW` call;
+        // `op.pTo` and `op.lpszProgressTitle` are null as unused for `FO_DELETE`.
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc != 0 || op.fAnyOperationsAborted != 0 {
+            return Err(std::io::Error::other(format!(
+                "SHFileOperationW failed moving '{}' to Recycle Bin (code {rc}, aborted={})",
+                clean.display(),
+                op.fAnyOperationsAborted
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "HOME environment variable unset",
+            )
+        })?;
+        let trash_dir = PathBuf::from(home).join(".Trash");
+        std::fs::create_dir_all(&trash_dir)?;
+        let base_name = clean
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "deleted-project".to_string());
+        let mut dest = trash_dir.join(&base_name);
+        if dest.exists() {
+            let ts = crate::lock::unix_now_secs();
+            dest = trash_dir.join(format!("{base_name}-{ts}-{}", uuid::Uuid::new_v4()));
+        }
+        std::fs::rename(&clean, &dest)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "neither XDG_DATA_HOME nor HOME is set",
+                )
+            })?;
+        let trash_files = data_home.join("Trash").join("files");
+        let trash_info = data_home.join("Trash").join("info");
+        std::fs::create_dir_all(&trash_files)?;
+        std::fs::create_dir_all(&trash_info)?;
+
+        let base_name = clean
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "deleted-project".to_string());
+        let mut entry_name = base_name.clone();
+        if trash_files.join(&entry_name).exists()
+            || trash_info.join(format!("{entry_name}.trashinfo")).exists()
+        {
+            entry_name = format!("{base_name}-{}", uuid::Uuid::new_v4());
+        }
+        let info_path = trash_info.join(format!("{entry_name}.trashinfo"));
+        let info_body = format!(
+            "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
+            clean.display()
+        );
+        std::fs::write(&info_path, info_body)?;
+        let dest = trash_files.join(&entry_name);
+        if let Err(err) = std::fs::rename(&clean, &dest) {
+            let _ = std::fs::remove_file(&info_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+}

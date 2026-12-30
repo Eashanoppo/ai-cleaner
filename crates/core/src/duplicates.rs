@@ -68,6 +68,12 @@ pub struct GitCloneGroup {
     pub reclaimable_allocated_bytes: u64,
     /// Count of paths within this group that shared `(fs_id, inode)` and were excluded.
     pub already_shared_paths: u64,
+    /// `true` when members reside on different drives/filesystems (cannot be hard-linked; deletion decision only).
+    #[serde(default)]
+    pub spans_multiple_drives: bool,
+    /// Drive/mount label for each corresponding member in `paths`.
+    #[serde(default)]
+    pub drive_labels: Vec<String>,
 }
 
 /// A fuzzy or exact non-Git duplicate pair/group identified from normalized tree hashes.
@@ -91,6 +97,12 @@ pub struct FuzzyDuplicateMatch {
     pub reclaimable_allocated_bytes: u64,
     /// Count of candidate file pairs sharing `(fs_id, inode)` that were excluded.
     pub already_shared_paths: u64,
+    /// `true` when `path_a` and `path_b` reside on different drives/filesystems.
+    #[serde(default)]
+    pub spans_multiple_drives: bool,
+    /// Drive/mount labels for `path_a` and `path_b`.
+    #[serde(default)]
+    pub drive_labels: Vec<String>,
 }
 
 /// Complete read-only duplicate detection report.
@@ -243,12 +255,17 @@ pub fn detect_duplicates(
             .total_reclaimable_allocated_bytes
             .saturating_add(reclaimable);
 
+        let member_paths: Vec<PathBuf> = distinct_members.into_iter().map(|(p, _)| p).collect();
+        let (spans_multiple_drives, drive_labels) = check_paths_drive_locality(&member_paths);
+
         report.exact_git_clones.push(GitCloneGroup {
             root_commit_sha: root_sha,
             remote_url_tiebreak: tiebreak_url,
-            paths: distinct_members.into_iter().map(|(p, _)| p).collect(),
+            paths: member_paths,
             reclaimable_allocated_bytes: reclaimable,
             already_shared_paths: total_shared,
+            spans_multiple_drives,
+            drive_labels,
         });
     }
 
@@ -337,6 +354,9 @@ pub fn detect_duplicates(
                 .total_reclaimable_allocated_bytes
                 .saturating_add(reclaimable);
 
+            let (spans_multiple_drives, drive_labels) =
+                check_paths_drive_locality(&[path_a.clone(), path_b.clone()]);
+
             report.fuzzy_duplicates.push(FuzzyDuplicateMatch {
                 path_a,
                 path_b,
@@ -347,6 +367,8 @@ pub fn detect_duplicates(
                 union_files: union,
                 reclaimable_allocated_bytes: reclaimable,
                 already_shared_paths: shared_pairs,
+                spans_multiple_drives,
+                drive_labels,
             });
         }
     }
@@ -699,4 +721,27 @@ pub fn estimate_reclaimable_npm_allocated(
     }
 
     (reclaimable_total, already_shared_paths, store_backed_count)
+}
+
+fn check_paths_drive_locality(paths: &[PathBuf]) -> (bool, Vec<String>) {
+    let mut devices = HashSet::new();
+    let mut labels = Vec::with_capacity(paths.len());
+    for p in paths {
+        match crate::fs_identity::inspect_path(p) {
+            Ok(info) => {
+                devices.insert(info.device_hex);
+                labels.push(format!("{} ({})", info.mount_point.display(), info.fs_kind));
+            }
+            Err(_) => {
+                let fallback = p
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                devices.insert(fallback.clone());
+                labels.push(fallback);
+            }
+        }
+    }
+    (devices.len() > 1, labels)
 }

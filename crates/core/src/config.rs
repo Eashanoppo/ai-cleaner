@@ -125,6 +125,8 @@ pub struct ScanConfig {
     pub pause_on_battery: bool,
     /// Additional user-configured directory paths to skip during scans.
     pub skip_paths: Vec<PathBuf>,
+    /// Default exclusion rule IDs explicitly disabled by the user (all defaults are ON unless listed here).
+    pub disabled_default_exclusions: Vec<String>,
     /// Files larger than this (MiB) are skipped unless `--thorough` is passed.
     pub hash_max_mb: u64,
 }
@@ -136,6 +138,7 @@ impl Default for ScanConfig {
             io_priority: IoPriority::Low,
             pause_on_battery: true,
             skip_paths: Vec::new(),
+            disabled_default_exclusions: Vec::new(),
             hash_max_mb: DEFAULT_HASH_MAX_MB,
         }
     }

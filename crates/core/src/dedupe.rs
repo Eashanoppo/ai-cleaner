@@ -17,7 +17,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,7 +30,10 @@ use crate::config::{Config, LinkStrategy};
 use crate::db::{BlobOriginRow, IndexDb, ProjectLinkRow};
 use crate::duplicates::detect_store_backed_project;
 use crate::error::{CleanerError, Result};
-use crate::fs_identity::{self, probe_hardlink, FilesystemInfo, LinkProbeOutcome};
+use crate::fs_identity::{
+    self, is_cloud_placeholder, is_reparse_or_symlink, probe_hardlink, probe_reflink,
+    FilesystemInfo, LinkProbeOutcome, ReflinkProbeOutcome,
+};
 use crate::hasher::HashCache;
 use crate::lock::unix_now_secs;
 use crate::long_path::{strip_extended_prefix, to_extended_path};
@@ -148,6 +151,14 @@ pub fn choose_link_strategy(
     target_dir: &Path,
     fs_info: &FilesystemInfo,
 ) -> Result<EffectiveLinkStrategy> {
+    let reflink_probed_ok = if fs_info.supports_reflinks {
+        matches!(
+            probe_reflink(store_dir, target_dir),
+            ReflinkProbeOutcome::Supported { .. }
+        )
+    } else {
+        false
+    };
     let probe = probe_hardlink(store_dir, target_dir);
     let probed_hardlink_ok = matches!(
         probe,
@@ -158,7 +169,7 @@ pub fn choose_link_strategy(
 
     match config.links.strategy {
         LinkStrategy::Reflink => {
-            if fs_info.supports_reflinks {
+            if reflink_probed_ok {
                 if fs_info.fs_kind.to_ascii_lowercase().contains("apfs") {
                     Ok(EffectiveLinkStrategy::Clonefile)
                 } else {
@@ -168,7 +179,7 @@ pub fn choose_link_strategy(
                 Err(CleanerError::UnsupportedFilesystem {
                     path: target_dir.to_path_buf(),
                     fs_type: fs_info.fs_kind.clone(),
-                    reason: "configured for reflink-only, but filesystem does not support reflinks"
+                    reason: "configured for reflink-only, but runtime reflink probe failed on this mount"
                         .to_string(),
                 })
             }
@@ -185,15 +196,11 @@ pub fn choose_link_strategy(
             }
         }
         LinkStrategy::Auto => {
-            if fs_info.supports_reflinks {
+            if reflink_probed_ok {
                 if fs_info.fs_kind.to_ascii_lowercase().contains("apfs") {
                     return Ok(EffectiveLinkStrategy::Clonefile);
                 }
-                if fs_info.fs_kind.to_ascii_lowercase().contains("btrfs")
-                    || fs_info.fs_kind.to_ascii_lowercase().contains("zfs")
-                {
-                    return Ok(EffectiveLinkStrategy::Reflink);
-                }
+                return Ok(EffectiveLinkStrategy::Reflink);
             }
             if probed_hardlink_ok && fs_info.supports_hardlinks {
                 Ok(EffectiveLinkStrategy::Hardlink)
@@ -1130,4 +1137,491 @@ pub fn resolve_dedupe_targets(db: &IndexDb, project_arg: Option<&str>) -> Result
         }
     }
     Ok(targets.into_iter().collect())
+}
+
+/// Share status for one top-level `node_modules` package (Level 2 expanded view).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageShareStatus {
+    Shared,
+    Unique,
+    AlreadyLinked,
+}
+
+/// Per-package library breakdown (`node_modules` only; never per-file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageLibraryEntry {
+    pub package_name: String,
+    pub version: Option<String>,
+    pub allocated_bytes: u64,
+    pub shared_bytes: u64,
+    pub unique_bytes: u64,
+    pub already_linked_bytes: u64,
+    pub status: PackageShareStatus,
+}
+
+/// How non-`node_modules` libraries/caches (`.venv`, `target/`, `.next`, etc.) are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonHardlinkLibraryHandling {
+    ReportAndPrune,
+    ReflinkEligible,
+}
+
+/// Summary of a non-`node_modules` library/build directory inside a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonHardlinkLibraryInfo {
+    pub dir_name: String,
+    pub allocated_bytes: u64,
+    pub handling: NonHardlinkLibraryHandling,
+    pub reason: String,
+}
+
+/// Level 1 (default) per-project library summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLibrarySummary {
+    pub project_root: PathBuf,
+    pub device_hex: String,
+    pub fs_kind: String,
+    pub node_modules_total_bytes: u64,
+    pub shared_with_other_projects_bytes: u64,
+    pub unique_bytes: u64,
+    pub already_linked_bytes: u64,
+    pub shared_package_count: usize,
+    pub total_package_count: usize,
+    pub other_libraries: Vec<NonHardlinkLibraryInfo>,
+}
+
+/// Outcome of attempting CoW reflink deduplication on `.venv` or `target/`.
+///
+/// Strictly gated on a live runtime reflink probe (`clonefile`/`FICLONE`):
+/// never falls back to hard links because pip/uv/cargo rewrite metadata in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CowReflinkReport {
+    pub target_dir: PathBuf,
+    pub probed_supported: bool,
+    pub applied: bool,
+    pub files_reflinked: u64,
+    pub reclaimed_allocated_bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawPkgInfo {
+    package_name: String,
+    version: Option<String>,
+    allocated_bytes: u64,
+    already_linked_bytes: u64,
+}
+
+/// Summarize Level 1 library metrics for all `project_roots` (never per-file).
+pub fn summarize_project_libraries(
+    project_roots: &[PathBuf],
+    store_base: Option<&Path>,
+    db: Option<&IndexDb>,
+) -> Vec<ProjectLibrarySummary> {
+    let mut pkg_map: BTreeMap<PathBuf, Vec<RawPkgInfo>> = BTreeMap::new();
+    let mut fs_cache: BTreeMap<PathBuf, FilesystemInfo> = BTreeMap::new();
+    let mut pkg_project_owners: HashMap<(String, String, Option<String>), HashSet<PathBuf>> =
+        HashMap::new();
+
+    // Collect top-level package stats per project and index `(device_hex, name, version) -> projects`.
+    for root in project_roots {
+        let clean_root = strip_extended_prefix(root);
+        let Ok(fs_info) = fs_identity::inspect_path(&clean_root) else {
+            continue;
+        };
+        let dev = fs_info.device_hex.clone();
+        fs_cache.insert(clean_root.clone(), fs_info);
+
+        let pkgs = scan_top_level_node_packages(&clean_root, db);
+        for p in &pkgs {
+            pkg_project_owners
+                .entry((dev.clone(), p.package_name.clone(), p.version.clone()))
+                .or_default()
+                .insert(clean_root.clone());
+        }
+        pkg_map.insert(clean_root, pkgs);
+    }
+
+    let mut summaries = Vec::new();
+    for root in project_roots {
+        let clean_root = strip_extended_prefix(root);
+        let Some(fs_info) = fs_cache.get(&clean_root) else {
+            continue;
+        };
+        let pkgs = pkg_map.get(&clean_root).map(Vec::as_slice).unwrap_or(&[]);
+
+        let mut node_modules_total_bytes = 0u64;
+        let mut shared_with_other_projects_bytes = 0u64;
+        let mut unique_bytes = 0u64;
+        let mut already_linked_bytes = 0u64;
+        let mut shared_package_count = 0usize;
+
+        for p in pkgs {
+            node_modules_total_bytes = node_modules_total_bytes.saturating_add(p.allocated_bytes);
+            already_linked_bytes = already_linked_bytes.saturating_add(p.already_linked_bytes);
+            let owners = pkg_project_owners
+                .get(&(
+                    fs_info.device_hex.clone(),
+                    p.package_name.clone(),
+                    p.version.clone(),
+                ))
+                .map(|s| s.len())
+                .unwrap_or(1);
+            let is_shared_across_projects = owners > 1 || p.already_linked_bytes > 0;
+            if is_shared_across_projects {
+                shared_package_count += 1;
+                shared_with_other_projects_bytes =
+                    shared_with_other_projects_bytes.saturating_add(p.allocated_bytes);
+            } else {
+                unique_bytes = unique_bytes.saturating_add(p.allocated_bytes);
+            }
+        }
+
+        let other_libraries = inspect_non_hardlink_libraries(&clean_root, fs_info, store_base);
+
+        summaries.push(ProjectLibrarySummary {
+            project_root: clean_root,
+            device_hex: fs_info.device_hex.clone(),
+            fs_kind: fs_info.fs_kind.clone(),
+            node_modules_total_bytes,
+            shared_with_other_projects_bytes,
+            unique_bytes,
+            already_linked_bytes,
+            shared_package_count,
+            total_package_count: pkgs.len(),
+            other_libraries,
+        });
+    }
+
+    summaries
+}
+
+/// Inspect Level 2 per-package `node_modules` breakdown for `project_root` (on-demand).
+pub fn inspect_project_packages(
+    project_root: &Path,
+    all_project_roots: &[PathBuf],
+    db: Option<&IndexDb>,
+) -> Result<Vec<PackageLibraryEntry>> {
+    let clean_root = strip_extended_prefix(project_root);
+    let fs_info = fs_identity::inspect_path(&clean_root)?;
+    let target_pkgs = scan_top_level_node_packages(&clean_root, db);
+
+    let mut other_pkg_keys: HashSet<(String, Option<String>)> = HashSet::new();
+    for other in all_project_roots {
+        let clean_other = strip_extended_prefix(other);
+        if clean_other == clean_root {
+            continue;
+        }
+        let Ok(other_fs) = fs_identity::inspect_path(&clean_other) else {
+            continue;
+        };
+        if other_fs.device_hex != fs_info.device_hex {
+            continue;
+        }
+        for p in scan_top_level_node_packages(&clean_other, None) {
+            other_pkg_keys.insert((p.package_name, p.version));
+        }
+    }
+
+    let mut out: Vec<PackageLibraryEntry> = target_pkgs
+        .into_iter()
+        .map(|p| {
+            let has_peer = other_pkg_keys.contains(&(p.package_name.clone(), p.version.clone()));
+            let status =
+                if p.already_linked_bytes > 0 && p.already_linked_bytes >= p.allocated_bytes {
+                    PackageShareStatus::AlreadyLinked
+                } else if has_peer || p.already_linked_bytes > 0 {
+                    PackageShareStatus::Shared
+                } else {
+                    PackageShareStatus::Unique
+                };
+            let (shared_bytes, unique_bytes) = match status {
+                PackageShareStatus::Shared | PackageShareStatus::AlreadyLinked => {
+                    (p.allocated_bytes, 0)
+                }
+                PackageShareStatus::Unique => (0, p.allocated_bytes),
+            };
+            PackageLibraryEntry {
+                package_name: p.package_name,
+                version: p.version,
+                allocated_bytes: p.allocated_bytes,
+                shared_bytes,
+                unique_bytes,
+                already_linked_bytes: p.already_linked_bytes,
+                status,
+            }
+        })
+        .collect();
+
+    out.sort_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
+    Ok(out)
+}
+
+/// Gate `.venv` / `target/` CoW reflink deduplication strictly on a live runtime probe.
+///
+/// On NTFS, ext4, or any volume where `probe_reflink` does not return `Supported`,
+/// this returns report-only (`applied: false`) and NEVER falls back to hard links.
+pub fn run_cow_reflink_dedupe_dir(
+    target_dir: &Path,
+    store_base: &Path,
+    dry_run: bool,
+) -> Result<CowReflinkReport> {
+    let clean_target = strip_extended_prefix(target_dir);
+    let fs_info = fs_identity::inspect_path(&clean_target)?;
+    let store = ContentStore::resolve_same_filesystem(store_base, &fs_info)?;
+
+    if !fs_info.supports_reflinks {
+        return Ok(CowReflinkReport {
+            target_dir: clean_target,
+            probed_supported: false,
+            applied: false,
+            files_reflinked: 0,
+            reclaimed_allocated_bytes: 0,
+            reason: format!(
+                "{} does not support CoW reflinks; .venv/target/ are strictly report + lockfile-gated prune (hard links corrupt in-place writes)",
+                fs_info.fs_kind
+            ),
+        });
+    }
+
+    store.ensure_layout()?;
+    match probe_reflink(store.blobs_dir(), &clean_target) {
+        ReflinkProbeOutcome::Supported { reason } => {
+            if dry_run {
+                let (space, _) = metrics::measure_tree_space(&clean_target);
+                return Ok(CowReflinkReport {
+                    target_dir: clean_target,
+                    probed_supported: true,
+                    applied: false,
+                    files_reflinked: 0,
+                    reclaimed_allocated_bytes: space.allocated_bytes,
+                    reason: format!("{reason} (dry-run ready)"),
+                });
+            }
+            // Reflink eligible files into CAS blobs and clone back atomically.
+            let mut files_reflinked = 0u64;
+            let mut reclaimed = 0u64;
+            for entry in walkdir::WalkDir::new(to_extended_path(&clean_target))
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if is_reparse_or_symlink(&meta) || is_cloud_placeholder(&meta) || !meta.is_file() {
+                    continue;
+                }
+                let Ok((digest, _)) = hash_file_blake3(entry.path()) else {
+                    continue;
+                };
+                let blob_path = store.blob_path(&digest)?;
+                if !blob_path.exists() {
+                    if let Some(parent) = blob_path.parent() {
+                        let _ = fs::create_dir_all(to_extended_path(parent));
+                    }
+                    let _ = fs::copy(entry.path(), to_extended_path(&blob_path));
+                }
+                let tmp = entry.path().with_extension("ai-cleaner-reflink.tmp");
+                if sys::try_reflink_file(&to_extended_path(&blob_path), &tmp).unwrap_or(false)
+                    && sys::rename_durable(&tmp, entry.path()).is_ok()
+                {
+                    files_reflinked += 1;
+                    reclaimed = reclaimed.saturating_add(
+                        sys::query_allocated_bytes(entry.path()).unwrap_or(meta.len()),
+                    );
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+            Ok(CowReflinkReport {
+                target_dir: clean_target,
+                probed_supported: true,
+                applied: true,
+                files_reflinked,
+                reclaimed_allocated_bytes: reclaimed,
+                reason,
+            })
+        }
+        ReflinkProbeOutcome::Unsupported { reason }
+        | ReflinkProbeOutcome::CrossDevice { reason }
+        | ReflinkProbeOutcome::NotProbed { reason } => Ok(CowReflinkReport {
+            target_dir: clean_target,
+            probed_supported: false,
+            applied: false,
+            files_reflinked: 0,
+            reclaimed_allocated_bytes: 0,
+            reason,
+        }),
+    }
+}
+
+fn scan_top_level_node_packages(project_root: &Path, db: Option<&IndexDb>) -> Vec<RawPkgInfo> {
+    let nm_dir = project_root.join("node_modules");
+    let ext_nm = to_extended_path(&nm_dir);
+    if !ext_nm.is_dir() {
+        return Vec::new();
+    }
+
+    let project_str = project_root.to_string_lossy();
+    let linked_rels: HashSet<String> = db
+        .and_then(|d| d.load_project_links(Some(&project_str)).ok())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| r.rel_path.replace('\\', "/"))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut pkg_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&ext_nm) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                continue;
+            }
+            if name.starts_with('@') {
+                if let Ok(scoped_rd) = fs::read_dir(entry.path()) {
+                    for sub in scoped_rd.flatten() {
+                        let sub_name = sub.file_name().to_string_lossy().to_string();
+                        if sub_name.starts_with('.') {
+                            continue;
+                        }
+                        if let Ok(sub_meta) = fs::symlink_metadata(sub.path()) {
+                            if !is_reparse_or_symlink(&sub_meta) && sub_meta.is_dir() {
+                                pkg_dirs.push((
+                                    format!("{name}/{sub_name}"),
+                                    strip_extended_prefix(&sub.path()),
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                pkg_dirs.push((name, strip_extended_prefix(&entry.path())));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(pkg_dirs.len());
+    for (pkg_name, pkg_path) in pkg_dirs {
+        let version = read_package_version(&pkg_path);
+        let mut allocated_bytes = 0u64;
+        let mut already_linked_bytes = 0u64;
+
+        for entry in walkdir::WalkDir::new(to_extended_path(&pkg_path))
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || is_cloud_placeholder(&meta) || !meta.is_file() {
+                continue;
+            }
+            let alloc = sys::query_allocated_bytes(entry.path()).unwrap_or(meta.len());
+            allocated_bytes = allocated_bytes.saturating_add(alloc);
+
+            let rel_from_proj = strip_extended_prefix(entry.path())
+                .strip_prefix(project_root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let is_hardlinked_nlink = sys::query_link_count(entry.path()).unwrap_or(1) > 1;
+            if is_hardlinked_nlink || linked_rels.contains(&rel_from_proj) {
+                already_linked_bytes = already_linked_bytes.saturating_add(alloc);
+            }
+        }
+
+        out.push(RawPkgInfo {
+            package_name: pkg_name,
+            version,
+            allocated_bytes,
+            already_linked_bytes,
+        });
+    }
+    out
+}
+
+fn read_package_version(pkg_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(to_extended_path(&pkg_dir.join("package.json"))).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn inspect_non_hardlink_libraries(
+    project_root: &Path,
+    fs_info: &FilesystemInfo,
+    store_base: Option<&Path>,
+) -> Vec<NonHardlinkLibraryInfo> {
+    const DIRS: &[&str] = &[
+        ".venv",
+        "venv",
+        "target",
+        ".next",
+        ".turbo",
+        ".nuxt",
+        ".astro",
+        ".svelte-kit",
+    ];
+    let mut out = Vec::new();
+    for dir_name in DIRS {
+        let dir_path = project_root.join(dir_name);
+        if !to_extended_path(&dir_path).is_dir() {
+            continue;
+        }
+        let (space, _) = metrics::measure_tree_space(&dir_path);
+        let is_venv_or_target = matches!(*dir_name, ".venv" | "venv" | "target");
+
+        let (handling, reason) = if is_venv_or_target && fs_info.supports_reflinks {
+            let probe_ok = store_base
+                .and_then(|sb| ContentStore::resolve_same_filesystem(sb, fs_info).ok())
+                .map(|st| {
+                    matches!(
+                        probe_reflink(st.blobs_dir(), &dir_path),
+                        ReflinkProbeOutcome::Supported { .. }
+                    )
+                })
+                .unwrap_or(false);
+            if probe_ok {
+                (
+                    NonHardlinkLibraryHandling::ReflinkEligible,
+                    "CoW reflink probe succeeded; eligible for isolated reflink deduplication"
+                        .to_string(),
+                )
+            } else {
+                (
+                    NonHardlinkLibraryHandling::ReportAndPrune,
+                    "CoW reflink probe failed or unverified; report + lockfile-gated prune only"
+                        .to_string(),
+                )
+            }
+        } else {
+            (
+                NonHardlinkLibraryHandling::ReportAndPrune,
+                format!(
+                    "{} uses report + prune only (hard links propagate in-place writes in {})",
+                    dir_name, fs_info.fs_kind
+                ),
+            )
+        };
+
+        out.push(NonHardlinkLibraryInfo {
+            dir_name: (*dir_name).to_string(),
+            allocated_bytes: space.allocated_bytes,
+            handling,
+            reason,
+        });
+    }
+    out
 }

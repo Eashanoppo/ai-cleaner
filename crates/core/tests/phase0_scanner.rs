@@ -505,6 +505,18 @@ fn cli_json_contract_and_exit_codes() {
     assert_eq!(doc_json["command"], "doctor");
     assert!(doc_json["data"]["filesystems"].is_array());
     assert!(doc_json["warnings"].is_array());
+
+    // 3. `projects --json` emits schema_version 1 envelope with `projects` array and `scan_count`.
+    let proj_out = Command::new(&cli_bin)
+        .args(["--json", "projects"])
+        .output()
+        .unwrap();
+    assert_eq!(proj_out.status.code(), Some(0));
+    let proj_json: serde_json::Value = serde_json::from_slice(&proj_out.stdout).unwrap();
+    assert_eq!(proj_json["schema_version"], 1);
+    assert_eq!(proj_json["command"], "projects");
+    assert!(proj_json["data"]["projects"].is_array());
+    assert!(proj_json["data"]["scan_count"].is_number());
 }
 
 #[test]

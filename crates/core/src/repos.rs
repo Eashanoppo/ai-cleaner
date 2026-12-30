@@ -39,10 +39,38 @@ pub struct RepoEntry {
     pub remotes: Vec<GitRemoteInfo>,
     pub package_manager: Option<String>,
     pub already_store_backed: bool,
+    #[serde(default)]
+    pub local_user_name: Option<String>,
+    #[serde(default)]
+    pub local_user_email: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub ahead_count: Option<u64>,
+    #[serde(default)]
+    pub dirty_count: u64,
+    #[serde(default)]
+    pub safe_to_delete_via_github: bool,
+    #[serde(default)]
+    pub delete_safety_reason: String,
+}
+
+fn read_git_stdout_trimmed(root: &Path, args: &[&str]) -> Option<String> {
+    let out = crate::git::run_git_argv(root, args).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
 }
 
 /// Inspect a single Git repository on disk using `gix` and return its remotes
-/// (credentials stripped) and real root-commit SHA.
+/// (credentials stripped), real root-commit SHA, local git identity, and
+/// safe-to-delete-via-GitHub status (read-only; never mutates `.git`).
 pub fn inspect_git_repo(
     root_path: &Path,
     is_worktree: bool,
@@ -88,13 +116,59 @@ pub fn inspect_git_repo(
     let already_store_backed =
         detect_store_backed_project(root_path, package_manager.as_deref()).is_some();
 
+    let clean_root = strip_extended_prefix(root_path);
+    let local_user_name = read_git_stdout_trimmed(&clean_root, &["config", "--get", "user.name"]);
+    let local_user_email = read_git_stdout_trimmed(&clean_root, &["config", "--get", "user.email"]);
+    let branch = read_git_stdout_trimmed(&clean_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let ahead_count = read_git_stdout_trimmed(&clean_root, &["rev-list", "--count", "@{u}..HEAD"])
+        .and_then(|s| s.parse::<u64>().ok());
+    let dirty_count = crate::git::run_git_argv(&clean_root, &["status", "--porcelain"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count() as u64
+        })
+        .unwrap_or(0);
+
+    let (safe_to_delete_via_github, delete_safety_reason) = if remotes.is_empty() {
+        (
+            false,
+            "Local-only repository (no GitHub remote)".to_string(),
+        )
+    } else if dirty_count > 0 {
+        (
+            false,
+            format!("Has {dirty_count} uncommitted/untracked file(s)"),
+        )
+    } else if ahead_count.unwrap_or(1) > 0 {
+        match ahead_count {
+            Some(n) => (false, format!("Has {n} unpushed commit(s) ahead of origin")),
+            None => (false, "No upstream tracking branch configured".to_string()),
+        }
+    } else {
+        (
+            true,
+            "Clean & synced with origin (0 dirty, 0 unpushed)".to_string(),
+        )
+    };
+
     Some(RepoEntry {
-        root_path: strip_extended_prefix(root_path),
+        root_path: clean_root,
         is_worktree,
         root_commit_sha,
         remotes,
         package_manager,
         already_store_backed,
+        local_user_name,
+        local_user_email,
+        branch,
+        ahead_count,
+        dirty_count,
+        safe_to_delete_via_github,
+        delete_safety_reason,
     })
 }
 

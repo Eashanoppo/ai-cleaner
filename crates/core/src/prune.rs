@@ -261,6 +261,30 @@ pub fn prune_project(
     quarantine_days: u32,
     apply: bool,
 ) -> Result<PruneRunReport> {
+    prune_project_with_classes(
+        project_root,
+        store_base,
+        db,
+        quarantine_days,
+        apply,
+        true,
+        true,
+    )
+}
+
+/// Execute dry-run planning or atomic quarantine pruning filtered by safety class.
+///
+/// Setting `include_class_b = false` quarantines ONLY Class A build/dev caches
+/// (`.next`, `__pycache__`, `.turbo`, etc.) while keeping `node_modules` / `.venv` intact.
+pub fn prune_project_with_classes(
+    project_root: &Path,
+    store_base: &Path,
+    db: &mut IndexDb,
+    quarantine_days: u32,
+    apply: bool,
+    include_class_a: bool,
+    include_class_b: bool,
+) -> Result<PruneRunReport> {
     let canon_proj = strip_extended_prefix(project_root);
     let proj_fs = fs_identity::inspect_path(&canon_proj)?;
     let store = ContentStore::resolve_same_filesystem(store_base, &proj_fs)?;
@@ -294,8 +318,18 @@ pub fn prune_project(
     }
 
     let candidates = evaluate_prune_candidates(&canon_proj);
-    let eligible: Vec<&PruneCandidateDecision> = candidates.iter().filter(|c| c.eligible).collect();
-    let total_skipped_count = candidates.iter().filter(|c| !c.eligible).count();
+    let eligible: Vec<&PruneCandidateDecision> = candidates
+        .iter()
+        .filter(|c| {
+            c.eligible
+                && match c.class {
+                    PruneClass::ClassA => include_class_a,
+                    PruneClass::ClassB => include_class_b,
+                    PruneClass::ClassC => false,
+                }
+        })
+        .collect();
+    let total_skipped_count = candidates.len().saturating_sub(eligible.len());
 
     if !apply || eligible.is_empty() {
         let total_alloc: u64 = eligible
@@ -873,4 +907,126 @@ fn apply_file_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
+}
+
+/// Result of inspecting or cleaning a Unity project's regenerable `Library/` cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnityLibraryCleanReport {
+    pub project_root: PathBuf,
+    pub library_path: PathBuf,
+    pub allocated_bytes: u64,
+    pub applied: bool,
+    pub purged_immediately: bool,
+}
+
+/// Safely purge ONLY eligible Class A build caches (`.next`, `__pycache__`, `.turbo`, etc.)
+/// directly from `project_root` when the user explicitly opts to immediately reclaim space.
+/// Never touches Class B (`node_modules`/`.venv`) or Class C (`src/`, `dist/`, `build/`).
+pub fn purge_class_a_caches_safely(project_root: &Path) -> Result<u64> {
+    let canon_proj = strip_extended_prefix(project_root);
+    let candidates = evaluate_prune_candidates(&canon_proj);
+    let eligible: Vec<PruneCandidateDecision> = candidates
+        .into_iter()
+        .filter(|c| c.eligible && c.class == PruneClass::ClassA)
+        .collect();
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+    let open_pids = sys::find_open_handles_in_dir(&canon_proj);
+    if !open_pids.is_empty() {
+        return Err(CleanerError::PreconditionFailed {
+            project: canon_proj,
+            reason: PreconditionReason::OpenHandles(open_pids),
+        });
+    }
+    let mut reclaimed = 0u64;
+    for cand in eligible {
+        let safe_target = ensure_safe_rel_under_root(&canon_proj, &cand.name)?;
+        if let Ok(meta) = fs::symlink_metadata(to_extended_path(&safe_target)) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(CleanerError::Config(format!(
+                    "refusing to delete symlink or reparse point: {}",
+                    safe_target.display()
+                )));
+            }
+            if meta.is_dir() {
+                fs::remove_dir_all(to_extended_path(&safe_target))
+                    .map_err(|e| CleanerError::io(&safe_target, e))?;
+                reclaimed = reclaimed.saturating_add(cand.allocated_bytes);
+            }
+        }
+    }
+    Ok(reclaimed)
+}
+
+/// Inspect, quarantine, or purge a Unity project's regenerable `Library/` folder.
+///
+/// Requires both `ProjectSettings/ProjectVersion.txt` and `Packages/manifest.json`
+/// so Unity can always regenerate `Library/` cleanly on next open.
+pub fn clean_unity_library_cache(
+    project_root: &Path,
+    store_base: &Path,
+    apply: bool,
+    purge_immediately: bool,
+) -> Result<UnityLibraryCleanReport> {
+    let canon_proj = strip_extended_prefix(project_root);
+    let ext_root = to_extended_path(&canon_proj);
+    if !ext_root
+        .join("ProjectSettings")
+        .join("ProjectVersion.txt")
+        .is_file()
+        || !ext_root.join("Packages").join("manifest.json").is_file()
+    {
+        return Err(CleanerError::Config(format!(
+            "refusing Unity Library cleanup on {}: missing ProjectSettings/ProjectVersion.txt or Packages/manifest.json",
+            canon_proj.display()
+        )));
+    }
+    let lib_dir = ensure_safe_rel_under_root(&canon_proj, "Library")?;
+    let ext_lib = to_extended_path(&lib_dir);
+    let meta = fs::symlink_metadata(&ext_lib).map_err(|e| CleanerError::io(&lib_dir, e))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err(CleanerError::Config(format!(
+            "refusing Unity Library cleanup: {} is not a regular directory",
+            lib_dir.display()
+        )));
+    }
+    let (space, _) = metrics::measure_tree_space(&lib_dir);
+    if !apply {
+        return Ok(UnityLibraryCleanReport {
+            project_root: canon_proj,
+            library_path: lib_dir,
+            allocated_bytes: space.allocated_bytes,
+            applied: false,
+            purged_immediately: purge_immediately,
+        });
+    }
+    let open_pids = sys::find_open_handles_in_dir(&lib_dir);
+    if !open_pids.is_empty() {
+        return Err(CleanerError::PreconditionFailed {
+            project: canon_proj,
+            reason: PreconditionReason::OpenHandles(open_pids),
+        });
+    }
+    if purge_immediately {
+        fs::remove_dir_all(&ext_lib).map_err(|e| CleanerError::io(&lib_dir, e))?;
+    } else {
+        let proj_fs = fs_identity::inspect_path(&canon_proj)?;
+        let store = ContentStore::resolve_same_filesystem(store_base, &proj_fs)?;
+        store.ensure_layout()?;
+        let q_dest = store
+            .quarantine_dir()
+            .join(format!("unity-library-{}", unix_now_secs()));
+        fs::create_dir_all(to_extended_path(&q_dest)).map_err(|e| CleanerError::io(&q_dest, e))?;
+        let target_dest = q_dest.join("Library");
+        fs::rename(&ext_lib, to_extended_path(&target_dest))
+            .map_err(|e| CleanerError::io(&lib_dir, e))?;
+    }
+    Ok(UnityLibraryCleanReport {
+        project_root: canon_proj,
+        library_path: lib_dir,
+        allocated_bytes: space.allocated_bytes,
+        applied: true,
+        purged_immediately: purge_immediately,
+    })
 }
