@@ -37,8 +37,9 @@ use ai_cleaner_core::ports::{
     execute_kill_with_toctou, KillTargetSnapshot, GRACEFUL_WAIT_SECS, SUPERVISOR_REBIND_WINDOW_SECS,
 };
 use ai_cleaner_core::prune::{
-    clean_unity_library_cache, evaluate_prune_candidates, prune_project,
-    prune_project_with_classes, purge_class_a_caches_safely, wake_project, DEFAULT_QUARANTINE_DAYS,
+    clean_unity_library_cache_with_progress, evaluate_prune_candidates, prune_project,
+    prune_project_with_classes, purge_class_a_caches_with_progress, wake_project,
+    DEFAULT_QUARANTINE_DAYS,
 };
 use ai_cleaner_core::scanner::{
     run_multi_root_scan, run_scan, ScanMode, ScanRequest, DEFAULT_DISCOVERY_MAX_DEPTH,
@@ -910,7 +911,7 @@ fn handle_client(
             state,
             paths,
             store_base,
-            &project_roots,
+            project_roots,
             confirmed_yes,
         ),
         Ok(IpcRequest::ApplyPrune {
@@ -925,7 +926,7 @@ fn handle_client(
             db,
             state,
             store_base,
-            &project_roots,
+            project_roots,
             purge_immediately,
             confirmed_yes,
         ),
@@ -937,7 +938,25 @@ fn handle_client(
             db,
             state,
             store_base,
-            &project_roots,
+            project_roots,
+            purge_immediately,
+            confirmed_yes,
+        ),
+        Ok(IpcRequest::RunSelectedOptions {
+            dedupe_roots,
+            cache_roots,
+            unity_roots,
+            purge_immediately,
+            confirmed_yes,
+        }) => handle_run_selected_options(
+            db,
+            config,
+            state,
+            paths,
+            store_base,
+            dedupe_roots,
+            cache_roots,
+            unity_roots,
             purge_immediately,
             confirmed_yes,
         ),
@@ -1157,96 +1176,434 @@ fn handle_apply_prune(
     }
 }
 
+fn validate_batch_roots(roots: &[String], empty_msg: &str) -> Result<(), String> {
+    if roots.is_empty() {
+        return Err(empty_msg.to_string());
+    }
+    for r in roots {
+        if r.trim().is_empty() || r.contains('\0') {
+            return Err("invalid project_root in batch".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn verify_indexed_roots(
+    db: &Arc<Mutex<IndexDb>>,
+    roots: &[String],
+    action: &str,
+) -> Result<(), String> {
+    let Ok(db_guard) = db.lock() else {
+        return Err("database mutex poisoned".to_string());
+    };
+    for raw in roots {
+        let proj_path = PathBuf::from(raw);
+        if !is_indexed_project(&db_guard, &proj_path) {
+            return Err(format!(
+                "refusing {action}: {raw} is not an indexed project"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dedupe_roots_with_progress(
+    db: &Arc<Mutex<IndexDb>>,
+    config: &Config,
+    state: &Arc<DaemonState>,
+    excluded: &[PathBuf],
+    store_base: &Path,
+    project_roots: &[String],
+    total_reclaimed: &mut u64,
+    skipped: &mut Vec<String>,
+) -> Result<(u64, u64, bool), String> {
+    let Ok(mut db_guard) = db.lock() else {
+        return Err("database mutex poisoned".to_string());
+    };
+    let total_projs = project_roots.len();
+    let mut total_linked = 0u64;
+    let mut total_stored = 0u64;
+    let mut cancelled = false;
+
+    for (idx, raw) in project_roots.iter().enumerate() {
+        if state.cancel_requested.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let proj_path = PathBuf::from(raw);
+        let proj_label = proj_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw.as_str())
+            .to_string();
+        state.push_progress(
+            "progress",
+            format!(
+                "Deduplicating project {}/{total_projs}: {proj_label}",
+                idx + 1
+            ),
+            Some("dedupe".to_string()),
+            Some(idx as u64),
+            Some(total_projs as u64),
+            Some(*total_reclaimed),
+            None,
+        );
+        let base_reclaimed = *total_reclaimed;
+        let rep = match run_dedupe_project(
+            &proj_path,
+            store_base,
+            excluded,
+            config,
+            &mut db_guard,
+            true,
+            true,
+            &state.cancel_requested,
+            |ev| {
+                let done = ev.files_done as u64;
+                let total = ev.files_total.max(1) as u64;
+                let pct = ((done.saturating_mul(100)) / total).min(100);
+                let tail = ev
+                    .current_item
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                let verb = if ev.phase == "hash" {
+                    "Hashing"
+                } else {
+                    "Linking"
+                };
+                state.push_progress(
+                    "progress",
+                    format!(
+                        "{verb} {}/{total_projs} ({proj_label}): {pct}% ({done}/{total} files){tail}",
+                        idx + 1,
+                    ),
+                    Some("dedupe".to_string()),
+                    Some(done),
+                    Some(total),
+                    Some(base_reclaimed.saturating_add(ev.bytes_processed)),
+                    None,
+                );
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                // Skip blocked/locked project safely and continue the batch.
+                let reason = format!("{proj_label}: {e}");
+                skipped.push(reason.clone());
+                state.push_progress(
+                    "progress",
+                    format!("Skipped {}/{total_projs} ({proj_label}) — {e}", idx + 1),
+                    Some("dedupe".to_string()),
+                    Some((idx + 1) as u64),
+                    Some(total_projs as u64),
+                    Some(*total_reclaimed),
+                    None,
+                );
+                continue;
+            }
+        };
+        total_linked = total_linked.saturating_add(rep.files_linked);
+        total_stored = total_stored.saturating_add(rep.blobs_stored);
+        *total_reclaimed = total_reclaimed.saturating_add(rep.reclaimed_allocated_bytes);
+        if rep.cancelled {
+            cancelled = true;
+            break;
+        }
+    }
+    Ok((total_linked, total_stored, cancelled))
+}
+
+fn run_cache_roots_with_progress(
+    db: &Arc<Mutex<IndexDb>>,
+    state: &Arc<DaemonState>,
+    store_base: &Path,
+    project_roots: &[String],
+    purge_immediately: bool,
+    total_reclaimed: &mut u64,
+    skipped: &mut Vec<String>,
+) -> Result<bool, String> {
+    let total_projs = project_roots.len();
+    for (idx, raw) in project_roots.iter().enumerate() {
+        if state.cancel_requested.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let proj_path = PathBuf::from(raw);
+        let proj_label = proj_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw.as_str())
+            .to_string();
+        let base_reclaimed = *total_reclaimed;
+        state.push_progress(
+            "progress",
+            format!(
+                "Cleaning Class A build caches {}/{total_projs}: {proj_label}",
+                idx + 1
+            ),
+            Some("prune_caches".to_string()),
+            Some(0),
+            Some(1),
+            Some(base_reclaimed),
+            None,
+        );
+        if purge_immediately {
+            match purge_class_a_caches_with_progress(&proj_path, &state.cancel_requested, |ev| {
+                let pct = ((ev.files_done.saturating_mul(100)) / ev.files_total.max(1)).min(100);
+                let tail = if ev.current_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", ev.current_path)
+                };
+                state.push_progress(
+                        "progress",
+                        format!(
+                            "Deleting caches {}/{total_projs} ({proj_label}): {pct}% ({}/{} files){tail}",
+                            idx + 1,
+                            ev.files_done,
+                            ev.files_total
+                        ),
+                        Some("prune_caches".to_string()),
+                        Some(ev.files_done),
+                        Some(ev.files_total),
+                        Some(base_reclaimed.saturating_add(ev.bytes_freed)),
+                        None,
+                    );
+            }) {
+                Ok(bytes) => *total_reclaimed = total_reclaimed.saturating_add(bytes),
+                Err(e) => {
+                    skipped.push(format!("{proj_label}: {e}"));
+                    state.push_progress(
+                        "progress",
+                        format!(
+                            "Skipped caches {}/{total_projs} ({proj_label}) — {e}",
+                            idx + 1
+                        ),
+                        Some("prune_caches".to_string()),
+                        Some((idx + 1) as u64),
+                        Some(total_projs as u64),
+                        Some(*total_reclaimed),
+                        None,
+                    );
+                }
+            }
+        } else {
+            let Ok(mut db_guard) = db.lock() else {
+                return Err("database mutex poisoned".to_string());
+            };
+            match prune_project_with_classes(
+                &proj_path,
+                store_base,
+                &mut db_guard,
+                DEFAULT_QUARANTINE_DAYS,
+                true,
+                true,
+                false,
+            ) {
+                Ok(rep) => {
+                    *total_reclaimed =
+                        total_reclaimed.saturating_add(rep.total_quarantined_allocated_bytes);
+                }
+                Err(e) => {
+                    skipped.push(format!("{proj_label}: {e}"));
+                    state.push_progress(
+                        "progress",
+                        format!(
+                            "Skipped caches {}/{total_projs} ({proj_label}) — {e}",
+                            idx + 1
+                        ),
+                        Some("prune_caches".to_string()),
+                        Some((idx + 1) as u64),
+                        Some(total_projs as u64),
+                        Some(*total_reclaimed),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn run_unity_roots_with_progress(
+    state: &Arc<DaemonState>,
+    store_base: &Path,
+    project_roots: &[String],
+    purge_immediately: bool,
+    total_reclaimed: &mut u64,
+    skipped: &mut Vec<String>,
+) -> Result<bool, String> {
+    let total_projs = project_roots.len();
+    for (idx, raw) in project_roots.iter().enumerate() {
+        if state.cancel_requested.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let proj_path = PathBuf::from(raw);
+        let proj_label = proj_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw.as_str())
+            .to_string();
+        let base_reclaimed = *total_reclaimed;
+        state.push_progress(
+            "progress",
+            format!(
+                "Cleaning Unity Library cache {}/{total_projs}: {proj_label}",
+                idx + 1
+            ),
+            Some("unity_library".to_string()),
+            Some(0),
+            Some(1),
+            Some(base_reclaimed),
+            None,
+        );
+        match clean_unity_library_cache_with_progress(
+            &proj_path,
+            store_base,
+            true,
+            purge_immediately,
+            &state.cancel_requested,
+            |ev| {
+                let pct = ((ev.files_done.saturating_mul(100)) / ev.files_total.max(1)).min(100);
+                let tail = if ev.current_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", ev.current_path)
+                };
+                let verb = if purge_immediately {
+                    "Deleting"
+                } else {
+                    "Quarantining"
+                };
+                state.push_progress(
+                    "progress",
+                    format!(
+                        "{verb} Unity Library {}/{total_projs} ({proj_label}): {pct}% ({}/{} files){tail}",
+                        idx + 1,
+                        ev.files_done,
+                        ev.files_total
+                    ),
+                    Some("unity_library".to_string()),
+                    Some(ev.files_done),
+                    Some(ev.files_total),
+                    Some(base_reclaimed.saturating_add(ev.bytes_freed)),
+                    None,
+                );
+            },
+        ) {
+            Ok(rep) => *total_reclaimed = total_reclaimed.saturating_add(rep.allocated_bytes),
+            Err(e) => {
+                skipped.push(format!("{proj_label}: {e}"));
+                state.push_progress(
+                    "progress",
+                    format!(
+                        "Skipped Unity {}/{total_projs} ({proj_label}) — {e}",
+                        idx + 1
+                    ),
+                    Some("unity_library".to_string()),
+                    Some((idx + 1) as u64),
+                    Some(total_projs as u64),
+                    Some(*total_reclaimed),
+                    None,
+                );
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn handle_run_batch_dedupe(
     db: &Arc<Mutex<IndexDb>>,
     config: &Arc<Config>,
     state: &Arc<DaemonState>,
     paths: &AppPaths,
     store_base: &Path,
-    project_roots: &[String],
+    project_roots: Vec<String>,
     confirmed_yes: bool,
 ) -> IpcResponse {
     if !confirmed_yes {
         return ipc_err("batch dedupe requires explicit confirmation");
     }
-    if project_roots.is_empty() {
-        return ipc_err("no projects selected for batch dedupe");
+    if let Err(e) = validate_batch_roots(&project_roots, "no projects selected for batch dedupe") {
+        return ipc_err(e);
     }
-    for r in project_roots {
-        if r.is_empty() || r.contains('\0') {
-            return ipc_err("invalid project_root in batch");
-        }
+    if let Err(e) = verify_indexed_roots(db, &project_roots, "dedupe") {
+        return ipc_err(e);
     }
     if let Err(e) = state.try_claim_job("batch_dedupe") {
         return ipc_err(e);
     }
+    state.cancel_requested.store(false, Ordering::Relaxed);
+    let j_db = Arc::clone(db);
+    let j_cfg = Arc::clone(config);
+    let j_state = Arc::clone(state);
+    let j_store = store_base.to_path_buf();
     let excluded = vec![
         paths.data_dir.clone(),
         paths.config_dir.clone(),
-        store_base.to_path_buf(),
+        j_store.clone(),
     ];
-    let cancel = AtomicBool::new(false);
     let total_projs = project_roots.len();
-    let mut total_linked = 0u64;
-    let mut total_stored = 0u64;
-    let mut total_reclaimed = 0u64;
-    let mut last_undo: Option<String> = None;
-
-    let res: std::result::Result<(), String> = (|| {
-        let Ok(mut db_guard) = db.lock() else {
-            return Err("database mutex poisoned".to_string());
-        };
-        for (idx, raw) in project_roots.iter().enumerate() {
-            let proj_path = PathBuf::from(raw);
-            if !is_indexed_project(&db_guard, &proj_path) {
-                return Err(format!(
-                    "refusing dedupe: {} is not an indexed project",
-                    raw
-                ));
+    thread::spawn(move || {
+        let _release_guard = JobReleaseGuard(&j_state);
+        j_state.push_progress(
+            "job_started",
+            format!("Starting batch dedupe across {total_projs} project(s)..."),
+            Some("dedupe".to_string()),
+            Some(0),
+            Some(total_projs as u64),
+            Some(0),
+            None,
+        );
+        let mut total_reclaimed = 0u64;
+        let mut skipped = Vec::new();
+        match run_dedupe_roots_with_progress(
+            &j_db,
+            &j_cfg,
+            &j_state,
+            &excluded,
+            &j_store,
+            &project_roots,
+            &mut total_reclaimed,
+            &mut skipped,
+        ) {
+            Ok((total_linked, total_stored, cancelled)) => {
+                let skip_suffix = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " | Skipped {} locked/failed: {}",
+                        skipped.len(),
+                        skipped.join("; ")
+                    )
+                };
+                let msg = if cancelled {
+                    format!(
+                        "Batch dedupe cancelled (linked {total_linked} file(s), stored {total_stored} blob(s), reclaimed {total_reclaimed} bytes){skip_suffix}"
+                    )
+                } else {
+                    format!(
+                        "Deduplicated {total_projs} project(s): linked {total_linked} file(s), stored {total_stored} blob(s), reclaimed {total_reclaimed} bytes{skip_suffix}"
+                    )
+                };
+                j_state.push_progress(
+                    "job_finished",
+                    msg,
+                    Some("done".to_string()),
+                    Some(1),
+                    Some(1),
+                    Some(total_reclaimed),
+                    Some(0),
+                );
             }
-            state.push_progress(
-                "progress",
-                format!("Deduplicating project {}/{total_projs}: {raw}", idx + 1),
-                Some("dedupe".to_string()),
-                Some(idx as u64),
-                Some(total_projs as u64),
-                Some(total_reclaimed),
-                None,
-            );
-            let rep = run_dedupe_project(
-                &proj_path,
-                store_base,
-                &excluded,
-                config,
-                &mut db_guard,
-                true,
-                true,
-                &cancel,
-                |_| {},
-            )
-            .map_err(|e| format!("dedupe failed on {raw}: {e}"))?;
-            total_linked = total_linked.saturating_add(rep.files_linked);
-            total_stored = total_stored.saturating_add(rep.blobs_stored);
-            total_reclaimed = total_reclaimed.saturating_add(rep.reclaimed_allocated_bytes);
-            if rep.undo_token.is_some() {
-                last_undo = rep.undo_token;
-            }
+            Err(err) => push_daemon_error(&j_state, err),
         }
-        Ok(())
-    })();
-
-    state.release_job();
-    match res {
-        Ok(()) => IpcResponse::ActionOk {
-            kind: "batch_dedupe".to_string(),
-            summary: format!(
-                "Deduplicated {total_projs} project(s): linked {total_linked} file(s), stored {total_stored} blob(s), reclaimed {total_reclaimed} bytes"
-            ),
-            undo_token: last_undo,
-            payload_json: None,
-            protocol_version: IPC_PROTOCOL_VERSION,
-        },
-        Err(msg) => ipc_err(msg),
+    });
+    IpcResponse::JobAccepted {
+        kind: "batch_dedupe".to_string(),
+        protocol_version: IPC_PROTOCOL_VERSION,
     }
 }
 
@@ -1254,85 +1611,88 @@ fn handle_run_batch_prune_caches(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
     store_base: &Path,
-    project_roots: &[String],
+    project_roots: Vec<String>,
     purge_immediately: bool,
     confirmed_yes: bool,
 ) -> IpcResponse {
     if !confirmed_yes {
         return ipc_err("batch cache prune requires explicit confirmation");
     }
-    if project_roots.is_empty() {
-        return ipc_err("no projects selected for cache prune");
+    if let Err(e) = validate_batch_roots(&project_roots, "no projects selected for cache prune") {
+        return ipc_err(e);
     }
-    for r in project_roots {
-        if r.is_empty() || r.contains('\0') {
-            return ipc_err("invalid project_root in batch");
-        }
+    if let Err(e) = verify_indexed_roots(db, &project_roots, "cache prune") {
+        return ipc_err(e);
     }
     if let Err(e) = state.try_claim_job("batch_prune_caches") {
         return ipc_err(e);
     }
+    state.cancel_requested.store(false, Ordering::Relaxed);
+    let j_db = Arc::clone(db);
+    let j_state = Arc::clone(state);
+    let j_store = store_base.to_path_buf();
     let total_projs = project_roots.len();
-    let mut total_reclaimed = 0u64;
-    let res: std::result::Result<(), String> = (|| {
-        let Ok(mut db_guard) = db.lock() else {
-            return Err("database mutex poisoned".to_string());
-        };
-        for (idx, raw) in project_roots.iter().enumerate() {
-            let proj_path = PathBuf::from(raw);
-            if !is_indexed_project(&db_guard, &proj_path) {
-                return Err(format!(
-                    "refusing cache prune: {} is not an indexed project",
-                    raw
-                ));
+    thread::spawn(move || {
+        let _release_guard = JobReleaseGuard(&j_state);
+        j_state.push_progress(
+            "job_started",
+            format!("Cleaning Class A build caches across {total_projs} project(s)..."),
+            Some("prune_caches".to_string()),
+            Some(0),
+            Some(total_projs as u64),
+            Some(0),
+            None,
+        );
+        let mut total_reclaimed = 0u64;
+        let mut skipped = Vec::new();
+        match run_cache_roots_with_progress(
+            &j_db,
+            &j_state,
+            &j_store,
+            &project_roots,
+            purge_immediately,
+            &mut total_reclaimed,
+            &mut skipped,
+        ) {
+            Ok(cancelled) => {
+                let skip_suffix = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " | Skipped {} locked/failed: {}",
+                        skipped.len(),
+                        skipped.join("; ")
+                    )
+                };
+                let msg = if cancelled {
+                    format!(
+                        "Cache cleanup cancelled ({total_reclaimed} bytes processed){skip_suffix}"
+                    )
+                } else if purge_immediately {
+                    format!(
+                        "Cleared Class A build caches across {total_projs} project(s): freed {total_reclaimed} bytes{skip_suffix}"
+                    )
+                } else {
+                    format!(
+                        "Quarantined Class A build caches across {total_projs} project(s): {total_reclaimed} bytes{skip_suffix}"
+                    )
+                };
+                j_state.push_progress(
+                    "job_finished",
+                    msg,
+                    Some("done".to_string()),
+                    Some(1),
+                    Some(1),
+                    Some(total_reclaimed),
+                    Some(0),
+                );
             }
-            state.push_progress(
-                "progress",
-                format!(
-                    "Cleaning Class A build caches {}/{total_projs}: {raw}",
-                    idx + 1
-                ),
-                Some("prune_caches".to_string()),
-                Some(idx as u64),
-                Some(total_projs as u64),
-                Some(total_reclaimed),
-                None,
-            );
-            if purge_immediately {
-                let bytes = purge_class_a_caches_safely(&proj_path)
-                    .map_err(|e| format!("cache cleanup failed on {raw}: {e}"))?;
-                total_reclaimed = total_reclaimed.saturating_add(bytes);
-            } else {
-                let rep = prune_project_with_classes(
-                    &proj_path,
-                    store_base,
-                    &mut db_guard,
-                    DEFAULT_QUARANTINE_DAYS,
-                    true,
-                    true,
-                    false,
-                )
-                .map_err(|e| format!("cache quarantine failed on {raw}: {e}"))?;
-                total_reclaimed =
-                    total_reclaimed.saturating_add(rep.total_quarantined_allocated_bytes);
-            }
+            Err(err) => push_daemon_error(&j_state, err),
         }
-        Ok(())
-    })();
-    state.release_job();
-    match res {
-        Ok(()) => IpcResponse::ActionOk {
-            kind: "batch_prune_caches".to_string(),
-            summary: if purge_immediately {
-                format!("Cleared Class A build caches across {total_projs} project(s): freed {total_reclaimed} bytes")
-            } else {
-                format!("Quarantined Class A build caches across {total_projs} project(s): {total_reclaimed} bytes")
-            },
-            undo_token: None,
-            payload_json: None,
-            protocol_version: IPC_PROTOCOL_VERSION,
-        },
-        Err(msg) => ipc_err(msg),
+    });
+    IpcResponse::JobAccepted {
+        kind: "batch_prune_caches".to_string(),
+        protocol_version: IPC_PROTOCOL_VERSION,
     }
 }
 
@@ -1340,68 +1700,237 @@ fn handle_clean_unity_libraries(
     db: &Arc<Mutex<IndexDb>>,
     state: &Arc<DaemonState>,
     store_base: &Path,
-    project_roots: &[String],
+    project_roots: Vec<String>,
     purge_immediately: bool,
     confirmed_yes: bool,
 ) -> IpcResponse {
     if !confirmed_yes {
         return ipc_err("Unity Library cleanup requires explicit confirmation");
     }
-    if project_roots.is_empty() {
-        return ipc_err("no Unity projects selected");
+    if let Err(e) = validate_batch_roots(&project_roots, "no Unity projects selected") {
+        return ipc_err(e);
     }
-    for r in project_roots {
-        if r.is_empty() || r.contains('\0') {
-            return ipc_err("invalid project_root in Unity batch");
-        }
+    if let Err(e) = verify_indexed_roots(db, &project_roots, "Unity cleanup") {
+        return ipc_err(e);
     }
     if let Err(e) = state.try_claim_job("clean_unity_libraries") {
         return ipc_err(e);
     }
+    state.cancel_requested.store(false, Ordering::Relaxed);
+    let j_state = Arc::clone(state);
+    let j_store = store_base.to_path_buf();
     let total_projs = project_roots.len();
-    let mut total_reclaimed = 0u64;
-    let res: std::result::Result<(), String> = (|| {
-        let Ok(db_guard) = db.lock() else {
-            return Err("database mutex poisoned".to_string());
-        };
-        for (idx, raw) in project_roots.iter().enumerate() {
-            let proj_path = PathBuf::from(raw);
-            if !is_indexed_project(&db_guard, &proj_path) {
-                return Err(format!(
-                    "refusing Unity cleanup: {} is not an indexed project",
-                    raw
-                ));
+    thread::spawn(move || {
+        let _release_guard = JobReleaseGuard(&j_state);
+        j_state.push_progress(
+            "job_started",
+            format!("Cleaning Unity Library/ caches across {total_projs} project(s)..."),
+            Some("unity_library".to_string()),
+            Some(0),
+            Some(total_projs as u64),
+            Some(0),
+            None,
+        );
+        let mut total_reclaimed = 0u64;
+        let mut skipped = Vec::new();
+        match run_unity_roots_with_progress(
+            &j_state,
+            &j_store,
+            &project_roots,
+            purge_immediately,
+            &mut total_reclaimed,
+            &mut skipped,
+        ) {
+            Ok(cancelled) => {
+                let skip_suffix = if skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " | Skipped {} locked/failed: {}",
+                        skipped.len(),
+                        skipped.join("; ")
+                    )
+                };
+                let msg = if cancelled {
+                    format!("Unity Library cleanup cancelled ({total_reclaimed} bytes reclaimed){skip_suffix}")
+                } else {
+                    format!(
+                        "Cleaned Unity Library/ caches across {total_projs} project(s): reclaimed {total_reclaimed} bytes{skip_suffix}"
+                    )
+                };
+                j_state.push_progress(
+                    "job_finished",
+                    msg,
+                    Some("done".to_string()),
+                    Some(1),
+                    Some(1),
+                    Some(total_reclaimed),
+                    Some(0),
+                );
             }
-            state.push_progress(
-                "progress",
-                format!(
-                    "Cleaning Unity Library cache {}/{total_projs}: {raw}",
-                    idx + 1
-                ),
-                Some("unity_library".to_string()),
-                Some(idx as u64),
-                Some(total_projs as u64),
-                Some(total_reclaimed),
-                None,
-            );
-            let rep = clean_unity_library_cache(&proj_path, store_base, true, purge_immediately)
-                .map_err(|e| format!("Unity cleanup failed on {raw}: {e}"))?;
-            total_reclaimed = total_reclaimed.saturating_add(rep.allocated_bytes);
+            Err(err) => push_daemon_error(&j_state, err),
         }
-        Ok(())
-    })();
-    state.release_job();
-    match res {
-        Ok(()) => IpcResponse::ActionOk {
-            kind: "clean_unity_libraries".to_string(),
-            summary: format!(
-                "Cleaned Unity Library/ caches across {total_projs} project(s): reclaimed {total_reclaimed} bytes"
+    });
+    IpcResponse::JobAccepted {
+        kind: "clean_unity_libraries".to_string(),
+        protocol_version: IPC_PROTOCOL_VERSION,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_run_selected_options(
+    db: &Arc<Mutex<IndexDb>>,
+    config: &Arc<Config>,
+    state: &Arc<DaemonState>,
+    paths: &AppPaths,
+    store_base: &Path,
+    dedupe_roots: Vec<String>,
+    cache_roots: Vec<String>,
+    unity_roots: Vec<String>,
+    purge_immediately: bool,
+    confirmed_yes: bool,
+) -> IpcResponse {
+    if !confirmed_yes {
+        return ipc_err("selected options execution requires explicit confirmation");
+    }
+    if dedupe_roots.is_empty() && cache_roots.is_empty() && unity_roots.is_empty() {
+        return ipc_err("no optimization targets selected");
+    }
+    for r in dedupe_roots
+        .iter()
+        .chain(cache_roots.iter())
+        .chain(unity_roots.iter())
+    {
+        if r.trim().is_empty() || r.contains('\0') {
+            return ipc_err("invalid project_root in selected options");
+        }
+    }
+    if let Err(e) = verify_indexed_roots(db, &dedupe_roots, "dedupe") {
+        return ipc_err(e);
+    }
+    if let Err(e) = verify_indexed_roots(db, &cache_roots, "cache prune") {
+        return ipc_err(e);
+    }
+    if let Err(e) = verify_indexed_roots(db, &unity_roots, "Unity cleanup") {
+        return ipc_err(e);
+    }
+    if let Err(e) = state.try_claim_job("selected_options") {
+        return ipc_err(e);
+    }
+    state.cancel_requested.store(false, Ordering::Relaxed);
+    let j_db = Arc::clone(db);
+    let j_cfg = Arc::clone(config);
+    let j_state = Arc::clone(state);
+    let j_store = store_base.to_path_buf();
+    let excluded = vec![
+        paths.data_dir.clone(),
+        paths.config_dir.clone(),
+        j_store.clone(),
+    ];
+    thread::spawn(move || {
+        let _release_guard = JobReleaseGuard(&j_state);
+        j_state.push_progress(
+            "job_started",
+            format!(
+                "Starting selected optimizations ({} dedupe, {} cache, {} Unity)...",
+                dedupe_roots.len(),
+                cache_roots.len(),
+                unity_roots.len()
             ),
-            undo_token: None,
-            payload_json: None,
-            protocol_version: IPC_PROTOCOL_VERSION,
-        },
-        Err(msg) => ipc_err(msg),
+            Some("selected_options".to_string()),
+            Some(0),
+            Some(1),
+            Some(0),
+            None,
+        );
+        let mut total_reclaimed = 0u64;
+        let mut total_linked = 0u64;
+        let mut cancelled = false;
+        let mut skipped = Vec::new();
+
+        if !dedupe_roots.is_empty() {
+            match run_dedupe_roots_with_progress(
+                &j_db,
+                &j_cfg,
+                &j_state,
+                &excluded,
+                &j_store,
+                &dedupe_roots,
+                &mut total_reclaimed,
+                &mut skipped,
+            ) {
+                Ok((linked, _stored, was_cancelled)) => {
+                    total_linked = linked;
+                    cancelled = was_cancelled;
+                }
+                Err(err) => {
+                    skipped.push(format!("dedupe phase: {err}"));
+                }
+            }
+        }
+        if !cancelled && !cache_roots.is_empty() {
+            match run_cache_roots_with_progress(
+                &j_db,
+                &j_state,
+                &j_store,
+                &cache_roots,
+                purge_immediately,
+                &mut total_reclaimed,
+                &mut skipped,
+            ) {
+                Ok(was_cancelled) => cancelled = was_cancelled,
+                Err(err) => {
+                    skipped.push(format!("cache phase: {err}"));
+                }
+            }
+        }
+        if !cancelled && !unity_roots.is_empty() {
+            match run_unity_roots_with_progress(
+                &j_state,
+                &j_store,
+                &unity_roots,
+                purge_immediately,
+                &mut total_reclaimed,
+                &mut skipped,
+            ) {
+                Ok(was_cancelled) => cancelled = was_cancelled,
+                Err(err) => {
+                    skipped.push(format!("unity phase: {err}"));
+                }
+            }
+        }
+
+        let skip_suffix = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " | Skipped {} locked/failed: {}",
+                skipped.len(),
+                skipped.join("; ")
+            )
+        };
+        let summary = if cancelled {
+            format!(
+                "Selected optimizations cancelled ({total_linked} linked, {total_reclaimed} bytes reclaimed){skip_suffix}"
+            )
+        } else {
+            format!(
+                "Applied selected optimizations: linked {total_linked} file(s), reclaimed {total_reclaimed} bytes{skip_suffix}"
+            )
+        };
+        j_state.push_progress(
+            "job_finished",
+            summary,
+            Some("done".to_string()),
+            Some(1),
+            Some(1),
+            Some(total_reclaimed),
+            Some(0),
+        );
+    });
+    IpcResponse::JobAccepted {
+        kind: "selected_options".to_string(),
+        protocol_version: IPC_PROTOCOL_VERSION,
     }
 }
 

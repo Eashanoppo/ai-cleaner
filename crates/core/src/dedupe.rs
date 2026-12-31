@@ -42,7 +42,7 @@ use crate::store::blobs::{
     self, hash_file_blake3, restore_private_copy, shard_threshold_for_fs, verify_file_blake3,
 };
 use crate::store::journal::{JournalEntry, JournalPhase, WriteAheadJournal};
-use crate::store::planner::{build_dedupe_plan, DedupePlan, PlannedFileAction};
+use crate::store::planner::{build_dedupe_plan_with_progress, DedupePlan, PlannedFileAction};
 use crate::store::{ContentStore, StoreMetaDb};
 use crate::sys;
 
@@ -72,6 +72,8 @@ pub struct DedupeProgress {
     pub files_done: usize,
     pub files_total: usize,
     pub bytes_processed: u64,
+    #[serde(default)]
+    pub current_item: Option<String>,
 }
 
 /// Result of planning or applying `dedupe` on a project.
@@ -280,22 +282,19 @@ where
     let mut all_excluded = excluded_roots.to_vec();
     all_excluded.push(store.root().to_path_buf());
 
-    // Measure before-state of `node_modules` cleanly on allocated + unique-inode bytes,
-    // plus combined `(store + node_modules)` unique_inode_bytes for exact net savings.
     let nm_dir = canon_proj.join("node_modules");
-    let (before_space, _) = if nm_dir.is_dir() {
+    on_progress(&DedupeProgress {
+        phase: "hash".to_string(),
+        files_done: 0,
+        files_total: 1,
+        bytes_processed: 0,
+        current_item: Some("Counting node_modules files...".to_string()),
+    });
+    let (before_space, total_nm_files) = if nm_dir.is_dir() {
         metrics::measure_tree_space(&nm_dir)
     } else {
         (SpaceAccounting::default(), 0)
     };
-    let mut before_combined_acc = SpaceAccumulator::new();
-    if store.blobs_dir().is_dir() {
-        metrics::measure_tree_into(store.blobs_dir(), &mut before_combined_acc);
-    }
-    if nm_dir.is_dir() {
-        metrics::measure_tree_into(&nm_dir, &mut before_combined_acc);
-    }
-    let before_combined_unique = before_combined_acc.totals().unique_inode_bytes;
 
     // If the store doesn't exist yet in dry-run mode, inspect its nearest existing parent for FS parity.
     let store_fs = if store.root().exists() {
@@ -307,7 +306,8 @@ where
     };
 
     let mut hash_cache = HashCache::new();
-    let plan = build_dedupe_plan(
+    let plan_total = total_nm_files.max(1) as usize;
+    let plan = build_dedupe_plan_with_progress(
         &canon_proj,
         store.root(),
         &all_excluded,
@@ -315,6 +315,20 @@ where
         &store_fs,
         None,
         &mut hash_cache,
+        cancel,
+        |examined, cur_path| {
+            let item = cur_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string());
+            on_progress(&DedupeProgress {
+                phase: "hash".to_string(),
+                files_done: (examined as usize).min(plan_total),
+                files_total: plan_total,
+                bytes_processed: 0,
+                current_item: item,
+            });
+        },
     )?;
 
     let project_id = db.ensure_project_id(&canon_proj, &proj_fs)?;
@@ -429,179 +443,243 @@ where
     let mut files_linked: u64 = 0;
     let mut blobs_stored: u64 = 0;
     let mut shards_created: u64 = 0;
+    let mut new_blobs_alloc: u64 = 0;
+    let mut linked_target_alloc: u64 = 0;
     let mut cancelled = false;
+    let mut shard_cache: HashMap<String, (PathBuf, u64)> = HashMap::new();
+    let mut touched_blob_refcounts: HashMap<String, u64> = HashMap::new();
 
-    for op in &plan.ops {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-        if !matches!(
-            op.action,
-            PlannedFileAction::StoreAndLink
-                | PlannedFileAction::LinkExisting
-                | PlannedFileAction::CreateShardAndLink
-        ) {
-            continue;
-        }
+    // Batch all SQLite inserts/updates inside periodic transactions so we don't
+    // pay a full fsync per file (cuts 300k commits down to ~600 commits).
+    const DB_TX_BATCH_SIZE: usize = 500;
+    db.connection().execute_batch("BEGIN IMMEDIATE;")?;
+    meta_db.connection().execute_batch("BEGIN IMMEDIATE;")?;
+    let mut tx_ops: usize = 0;
 
-        let op_id = Uuid::new_v4().to_string();
-
-        // Journal BEGIN (group commit).
-        journal.enqueue(JournalEntry::with_batch(
-            &op_id,
-            &plan.batch_id,
-            op.target_path.clone(),
-            &op.blob_id,
-            JournalPhase::Begin,
-        ))?;
-
-        // Step 1: ensure primary blob exists in store (ordinary writable file, sync'd, BLAKE3 verified).
-        let primary_path = store.blob_path(&op.blob_id)?;
-        if !primary_path.exists() {
-            let (_hex, stored_size) = blobs::ingest_copy_verified(
-                &op.target_path,
-                store.blobs_dir(),
-                &primary_path,
-                Some(&op.blob_id),
-            )?;
-            let alloc = sys::query_allocated_bytes(&primary_path).unwrap_or(stored_size);
-            meta_db.upsert_blob(&op.blob_id, stored_size, alloc)?;
-            blobs_stored += 1;
-        }
-
-        journal.enqueue(JournalEntry::with_batch(
-            &op_id,
-            &plan.batch_id,
-            op.target_path.clone(),
-            &op.blob_id,
-            JournalPhase::Stored,
-        ))?;
-
-        // Step 2: select shard (creating a fresh master COPY if link count reached threshold).
-        let shard = store.acquire_link_target(&op.blob_id, shard_threshold)?;
-        if shard.newly_created_shard {
-            shards_created += 1;
-        }
-
-        // Step 3: create link at temp path in the SAME directory as target, then flush journal BEFORE rename.
-        let ext_target = to_extended_path(&op.target_path);
-        let parent_dir = ext_target.parent().ok_or_else(|| {
-            CleanerError::io(
-                &op.target_path,
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent"),
-            )
-        })?;
-        let tmp_link = parent_dir.join(format!(".ai-cleaner-link-{}", Uuid::new_v4()));
-
-        let link_res = match strategy {
-            EffectiveLinkStrategy::Hardlink => {
-                fs::hard_link(to_extended_path(&shard.path), &tmp_link)
+    let loop_res: Result<()> = (|| {
+        for op in &plan.ops {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
             }
-            EffectiveLinkStrategy::Reflink | EffectiveLinkStrategy::Clonefile => {
-                match sys::reflink_file(&shard.path, &tmp_link) {
-                    Ok(()) => Ok(()),
-                    Err(e) if sys::is_cross_device_error(&e) => Err(e),
-                    Err(e)
-                        if config.links.strategy == LinkStrategy::Auto
-                            && sys::is_reflink_unsupported_error(&e) =>
-                    {
-                        actual_strategy = EffectiveLinkStrategy::Hardlink;
-                        fs::hard_link(to_extended_path(&shard.path), &tmp_link)
-                    }
-                    Err(e) => Err(e),
+            if !matches!(
+                op.action,
+                PlannedFileAction::StoreAndLink
+                    | PlannedFileAction::LinkExisting
+                    | PlannedFileAction::CreateShardAndLink
+            ) {
+                continue;
+            }
+
+            let op_id = Uuid::new_v4().to_string();
+
+            // Journal BEGIN (group commit).
+            journal.enqueue(JournalEntry::with_batch(
+                &op_id,
+                &plan.batch_id,
+                op.target_path.clone(),
+                &op.blob_id,
+                JournalPhase::Begin,
+            ))?;
+
+            // Step 1: ensure primary blob exists in store (ordinary writable file, sync'd, BLAKE3 verified).
+            let primary_path = store.blob_path(&op.blob_id)?;
+            if !primary_path.exists() {
+                let (_hex, stored_size) = blobs::ingest_copy_verified(
+                    &op.target_path,
+                    store.blobs_dir(),
+                    &primary_path,
+                    Some(&op.blob_id),
+                )?;
+                let alloc = sys::query_allocated_bytes(&primary_path).unwrap_or(stored_size);
+                meta_db.upsert_blob(&op.blob_id, stored_size, alloc)?;
+                blobs_stored += 1;
+                new_blobs_alloc = new_blobs_alloc.saturating_add(alloc);
+                shard_cache.insert(op.blob_id.clone(), (primary_path.clone(), 1));
+            }
+
+            journal.enqueue(JournalEntry::with_batch(
+                &op_id,
+                &plan.batch_id,
+                op.target_path.clone(),
+                &op.blob_id,
+                JournalPhase::Stored,
+            ))?;
+
+            // Step 2: select shard using in-memory link-count cache (refreshes from OS only at rollover).
+            let shard_path = match shard_cache.get_mut(&op.blob_id) {
+                Some((cached_path, cached_links))
+                    if shard_threshold.is_none_or(|lim| *cached_links + 1 < lim) =>
+                {
+                    *cached_links += 1;
+                    cached_path.clone()
                 }
-            }
-            EffectiveLinkStrategy::Copy => {
-                fs::copy(to_extended_path(&shard.path), &tmp_link).map(|_| ())
-            }
-        };
+                _ => {
+                    let shard = store.acquire_link_target(&op.blob_id, shard_threshold)?;
+                    if shard.newly_created_shard {
+                        shards_created += 1;
+                        new_blobs_alloc = new_blobs_alloc.saturating_add(op.allocated_bytes);
+                    }
+                    let cur = shard.real_link_count.saturating_add(1);
+                    shard_cache.insert(op.blob_id.clone(), (shard.path.clone(), cur));
+                    shard.path
+                }
+            };
 
-        if let Err(err) = link_res {
-            let _ = fs::remove_file(&tmp_link);
-            journal.append(&JournalEntry::with_batch(
+            // Step 3: create link at temp path in the SAME directory as target.
+            let ext_target = to_extended_path(&op.target_path);
+            let parent_dir = ext_target.parent().ok_or_else(|| {
+                CleanerError::io(
+                    &op.target_path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no parent"),
+                )
+            })?;
+            let tmp_link = parent_dir.join(format!(".ai-cleaner-link-{}", Uuid::new_v4()));
+
+            let link_res = match strategy {
+                EffectiveLinkStrategy::Hardlink => {
+                    fs::hard_link(to_extended_path(&shard_path), &tmp_link)
+                }
+                EffectiveLinkStrategy::Reflink | EffectiveLinkStrategy::Clonefile => {
+                    match sys::reflink_file(&shard_path, &tmp_link) {
+                        Ok(()) => Ok(()),
+                        Err(e) if sys::is_cross_device_error(&e) => Err(e),
+                        Err(e)
+                            if config.links.strategy == LinkStrategy::Auto
+                                && sys::is_reflink_unsupported_error(&e) =>
+                        {
+                            actual_strategy = EffectiveLinkStrategy::Hardlink;
+                            fs::hard_link(to_extended_path(&shard_path), &tmp_link)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                EffectiveLinkStrategy::Copy => {
+                    fs::copy(to_extended_path(&shard_path), &tmp_link).map(|_| ())
+                }
+            };
+
+            if let Err(err) = link_res {
+                let _ = fs::remove_file(&tmp_link);
+                journal.append(&JournalEntry::with_batch(
+                    &op_id,
+                    &plan.batch_id,
+                    op.target_path.clone(),
+                    &op.blob_id,
+                    JournalPhase::Failed,
+                ))?;
+                return Err(CleanerError::io(&op.target_path, err));
+            }
+
+            journal.enqueue(JournalEntry::with_batch(
                 &op_id,
                 &plan.batch_id,
                 op.target_path.clone(),
                 &op.blob_id,
-                JournalPhase::Failed,
+                JournalPhase::Linked,
             ))?;
-            return Err(CleanerError::io(&op.target_path, err));
-        }
+            if done_count == 0 {
+                // Flush before the very first rename in the batch; subsequent ops use group commit.
+                journal.flush_and_sync()?;
+            }
 
-        journal.enqueue(JournalEntry::with_batch(
-            &op_id,
-            &plan.batch_id,
-            op.target_path.clone(),
-            &op.blob_id,
-            JournalPhase::Linked,
-        ))?;
-        // Group-commit fsync ALWAYS happens before atomic rename over target.
-        journal.flush_and_sync()?;
+            // Step 4: atomic rename over target.
+            if let Err(err) = fs::rename(&tmp_link, &ext_target) {
+                let _ = fs::remove_file(&tmp_link);
+                journal.append(&JournalEntry::with_batch(
+                    &op_id,
+                    &plan.batch_id,
+                    op.target_path.clone(),
+                    &op.blob_id,
+                    JournalPhase::Failed,
+                ))?;
+                return Err(CleanerError::io(&op.target_path, err));
+            }
 
-        // Step 4: atomic rename over target.
-        if let Err(err) = fs::rename(&tmp_link, &ext_target) {
-            let _ = fs::remove_file(&tmp_link);
-            journal.append(&JournalEntry::with_batch(
+            // Step 5: journal DONE and update refcounts / project_links / provenance.
+            journal.enqueue(JournalEntry::with_batch(
                 &op_id,
                 &plan.batch_id,
                 op.target_path.clone(),
                 &op.blob_id,
-                JournalPhase::Failed,
+                JournalPhase::Done,
             ))?;
-            return Err(CleanerError::io(&op.target_path, err));
+
+            let new_refcount = shard_cache
+                .get(&op.blob_id)
+                .map(|(_, c)| c.saturating_sub(1).max(1))
+                .unwrap_or(1);
+            touched_blob_refcounts.insert(op.blob_id.clone(), new_refcount);
+
+            let rel_path = op
+                .target_path
+                .strip_prefix(&canon_proj)
+                .unwrap_or(&op.target_path)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            let prov = op.provenance.as_ref().map(|p| {
+                (
+                    p.ecosystem.as_str(),
+                    p.package_name.as_str(),
+                    p.version.as_str(),
+                    p.inner_path.as_str(),
+                )
+            });
+            db.record_dedupe_link(
+                project_id,
+                &rel_path,
+                &op.blob_id,
+                &proj_fs.device_hex,
+                op.apparent_bytes,
+                new_refcount,
+                prov,
+            )?;
+
+            files_linked += 1;
+            done_count += 1;
+            bytes_processed = bytes_processed.saturating_add(op.allocated_bytes);
+            linked_target_alloc = linked_target_alloc.saturating_add(op.allocated_bytes);
+            tx_ops += 1;
+
+            if tx_ops >= DB_TX_BATCH_SIZE {
+                db.connection().execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
+                meta_db
+                    .connection()
+                    .execute_batch("COMMIT; BEGIN IMMEDIATE;")?;
+                tx_ops = 0;
+            }
+
+            if done_count.is_multiple_of(200) || done_count == total_actionable {
+                let item = op
+                    .target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string());
+                on_progress(&DedupeProgress {
+                    phase: "dedupe".to_string(),
+                    files_done: done_count,
+                    files_total: total_actionable,
+                    bytes_processed,
+                    current_item: item,
+                });
+            }
         }
 
-        // Step 5: journal DONE and update refcounts / project_links / provenance.
-        journal.enqueue(JournalEntry::with_batch(
-            &op_id,
-            &plan.batch_id,
-            op.target_path.clone(),
-            &op.blob_id,
-            JournalPhase::Done,
-        ))?;
+        for (blob_id, refcount) in &touched_blob_refcounts {
+            meta_db.set_blob_refcount(blob_id, *refcount)?;
+        }
+        Ok(())
+    })();
 
-        let real_nlink = sys::query_link_count(&shard.path).unwrap_or(1);
-        let new_refcount = real_nlink.saturating_sub(1).max(1);
-        meta_db.set_blob_refcount(&op.blob_id, new_refcount)?;
-
-        let rel_path = op
-            .target_path
-            .strip_prefix(&canon_proj)
-            .unwrap_or(&op.target_path)
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join("/");
-        let prov = op.provenance.as_ref().map(|p| {
-            (
-                p.ecosystem.as_str(),
-                p.package_name.as_str(),
-                p.version.as_str(),
-                p.inner_path.as_str(),
-            )
-        });
-        db.record_dedupe_link(
-            project_id,
-            &rel_path,
-            &op.blob_id,
-            &proj_fs.device_hex,
-            op.apparent_bytes,
-            new_refcount,
-            prov,
-        )?;
-
-        files_linked += 1;
-        done_count += 1;
-        bytes_processed = bytes_processed.saturating_add(op.allocated_bytes);
-
-        on_progress(&DedupeProgress {
-            phase: "dedupe".to_string(),
-            files_done: done_count,
-            files_total: total_actionable,
-            bytes_processed,
-        });
+    if loop_res.is_err() {
+        let _ = db.connection().execute_batch("ROLLBACK;");
+        let _ = meta_db.connection().execute_batch("ROLLBACK;");
+        loop_res?;
     }
+    db.connection().execute_batch("COMMIT;")?;
+    meta_db.connection().execute_batch("COMMIT;")?;
 
     journal.commit()?;
     if !cancelled {
@@ -610,25 +688,14 @@ where
 
     let apply_run_number = db.increment_apply_count(project_id)?;
 
-    // Measure after-state of `node_modules` and combined `(store + node_modules)` unique inodes
-    // so net reclaimed bytes reflect real OS allocated disk space freed (accounting for store overhead).
     let mut after_acc = SpaceAccumulator::new();
     if nm_dir.is_dir() {
         metrics::measure_tree_into(&nm_dir, &mut after_acc);
     }
     let after_space = after_acc.totals();
 
-    let mut after_combined_acc = SpaceAccumulator::new();
-    if store.blobs_dir().is_dir() {
-        metrics::measure_tree_into(store.blobs_dir(), &mut after_combined_acc);
-    }
-    if nm_dir.is_dir() {
-        metrics::measure_tree_into(&nm_dir, &mut after_combined_acc);
-    }
-    let after_combined_unique = after_combined_acc.totals().unique_inode_bytes;
-
     let reclaimed_allocated_bytes = if actual_strategy.saves_space() {
-        before_combined_unique.saturating_sub(after_combined_unique)
+        linked_target_alloc.saturating_sub(new_blobs_alloc)
     } else {
         0
     };

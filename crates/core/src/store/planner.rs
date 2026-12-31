@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -320,6 +321,35 @@ pub fn build_dedupe_plan(
     known_pm: Option<&str>,
     hash_cache: &mut HashCache,
 ) -> Result<DedupePlan> {
+    build_dedupe_plan_with_progress(
+        project_root,
+        store_root,
+        excluded_roots,
+        proj_fs,
+        store_fs,
+        known_pm,
+        hash_cache,
+        &AtomicBool::new(false),
+        |_, _| {},
+    )
+}
+
+/// Same as [`build_dedupe_plan`] with real-time per-file hashing progress & cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dedupe_plan_with_progress<F>(
+    project_root: &Path,
+    store_root: &Path,
+    excluded_roots: &[PathBuf],
+    proj_fs: &FilesystemInfo,
+    store_fs: &FilesystemInfo,
+    known_pm: Option<&str>,
+    hash_cache: &mut HashCache,
+    cancel: &AtomicBool,
+    mut on_hash_progress: F,
+) -> Result<DedupePlan>
+where
+    F: FnMut(u64, &Path),
+{
     let batch_id = Uuid::new_v4().to_string();
     let canon_proj = strip_extended_prefix(project_root);
 
@@ -460,6 +490,14 @@ pub fn build_dedupe_plan(
         });
 
     for entry in walker {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CleanerError::Aborted {
+                op_id: batch_id,
+                completed: total_files_examined,
+                failed: 0,
+                reason: "cancelled during dedupe planning".to_string(),
+            });
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -511,6 +549,9 @@ pub fn build_dedupe_plan(
         }
 
         total_files_examined += 1;
+        if total_files_examined.is_multiple_of(200) {
+            on_hash_progress(total_files_examined, &display_path);
+        }
 
         // Symlinks, FIFOs, sockets, and device nodes are NEVER followed or replaced.
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -634,23 +675,49 @@ pub fn build_dedupe_plan(
                 provenance,
             });
         } else {
-            // Primary blob does not exist yet on disk — first appearance stores it,
-            // subsequent appearances in this same batch link to it.
-            let first_in_batch = !new_blobs_map.contains_key(&digest);
-            new_blobs_map.entry(digest.clone()).or_insert(allocated);
-
-            let key = (digest.clone(), 0u32);
-            let count = planned_shard_counts.entry(key).or_insert(1);
-            if *count >= max_links {
-                return Err(CleanerError::PreconditionFailed {
-                    project: canon_proj,
-                    reason: PreconditionReason::LinkLimitReached,
-                });
+            // Blob does not exist yet on disk — roll over across shard indices
+            // if a single project contains more than `shard_threshold` copies.
+            let limit = shard_threshold.unwrap_or(max_links);
+            let mut shard_idx: u32 = 0;
+            let cur_links;
+            let first_for_shard;
+            loop {
+                let key = (digest.clone(), shard_idx);
+                let count = planned_shard_counts.entry(key).or_insert(1);
+                if *count < limit {
+                    first_for_shard = *count == 1;
+                    cur_links = *count;
+                    *count += 1;
+                    break;
+                }
+                shard_idx =
+                    shard_idx
+                        .checked_add(1)
+                        .ok_or_else(|| CleanerError::PreconditionFailed {
+                            project: canon_proj.clone(),
+                            reason: PreconditionReason::LinkLimitReached,
+                        })?;
             }
-            let cur_links = *count;
-            *count += 1;
 
-            if !first_in_batch
+            let (action, is_new_blob) = if shard_idx == 0 {
+                let is_first = !new_blobs_map.contains_key(&digest);
+                new_blobs_map.entry(digest.clone()).or_insert(allocated);
+                (PlannedFileAction::StoreAndLink, is_first)
+            } else {
+                let s_key = format!("{digest}.{shard_idx}");
+                let is_first = !new_blobs_map.contains_key(&s_key);
+                new_blobs_map.entry(s_key).or_insert(allocated);
+                (
+                    if first_for_shard {
+                        PlannedFileAction::CreateShardAndLink
+                    } else {
+                        PlannedFileAction::LinkExisting
+                    },
+                    is_first,
+                )
+            };
+
+            if !is_new_blob
                 && !is_copy_only
                 && target_inode
                     .as_ref()
@@ -665,8 +732,8 @@ pub fn build_dedupe_plan(
                 blob_id: digest,
                 apparent_bytes: apparent,
                 allocated_bytes: allocated,
-                action: PlannedFileAction::StoreAndLink,
-                target_shard_index: 0,
+                action,
+                target_shard_index: shard_idx,
                 current_blob_link_count: cur_links,
                 provenance,
             });

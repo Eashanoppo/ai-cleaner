@@ -45,6 +45,15 @@ pub const IGNORED_TREE_DIRS: &[&str] = &[
     ".astro",
     ".cache",
     "coverage",
+    "Library",
+    "Temp",
+    "Obj",
+    "Logs",
+    "Builds",
+    "vendor",
+    ".gradle",
+    ".vs",
+    ".idea",
 ];
 
 /// Classification of how a project's package manager stores dependencies.
@@ -153,11 +162,26 @@ struct NormalizedTree {
     file_inodes: HashMap<String, (Option<InodeKey>, u64)>,
 }
 
+/// Detect exact Git clones (same root-commit SHA via `gix`), same-inode exclusions,
+/// and store-backed package managers without running slow full-tree fuzzy hashing across
+/// multi-GB non-Git workspaces (ideal for fast UI GitHub Radar rendering).
+pub fn detect_exact_git_duplicates(candidates: &[DuplicateCandidate]) -> DuplicateReport {
+    detect_duplicates_inner(candidates, DEFAULT_MIN_FUZZY_SIMILARITY, false)
+}
+
 /// Detect exact Git clones, fuzzy non-Git duplicates, same-inode exclusions, and
 /// store-backed package managers across `candidates`.
 pub fn detect_duplicates(
     candidates: &[DuplicateCandidate],
     min_fuzzy_similarity: u8,
+) -> DuplicateReport {
+    detect_duplicates_inner(candidates, min_fuzzy_similarity, true)
+}
+
+fn detect_duplicates_inner(
+    candidates: &[DuplicateCandidate],
+    min_fuzzy_similarity: u8,
+    include_fuzzy_non_git: bool,
 ) -> DuplicateReport {
     let mut report = DuplicateReport::default();
 
@@ -269,107 +293,110 @@ pub fn detect_duplicates(
         });
     }
 
-    // 2. Fuzzy non-Git duplicates via normalized tree hash.
-    non_git_paths.sort();
-    non_git_paths.dedup();
-    let trees: Vec<NormalizedTree> = non_git_paths
-        .iter()
-        .filter_map(|p| compute_normalized_tree(p))
-        .collect();
+    // 2. Fuzzy non-Git duplicates via normalized tree hash (when requested).
+    if include_fuzzy_non_git {
+        non_git_paths.sort();
+        non_git_paths.dedup();
+        let trees: Vec<NormalizedTree> = non_git_paths
+            .iter()
+            .filter_map(|p| compute_normalized_tree(p))
+            .collect();
 
-    for i in 0..trees.len() {
-        for j in (i + 1)..trees.len() {
-            let a = &trees[i];
-            let b = &trees[j];
+        for i in 0..trees.len() {
+            for j in (i + 1)..trees.len() {
+                let a = &trees[i];
+                let b = &trees[j];
 
-            // Same-inode root directory pairs are already shared — never duplicates.
-            if let (Some(ka), Some(kb)) = (&a.root_inode, &b.root_inode) {
-                if ka == kb {
-                    report.already_shared_paths = report.already_shared_paths.saturating_add(1);
-                    continue;
-                }
-            }
-
-            if a.entries.is_empty() && b.entries.is_empty() {
-                continue;
-            }
-
-            let matching = a.entries.intersection(&b.entries).count();
-            let union = a.entries.union(&b.entries).count();
-            if union == 0 {
-                continue;
-            }
-
-            let similarity = if a.tree_hash == b.tree_hash {
-                100u8
-            } else {
-                (((matching as f64) / (union as f64)) * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as u8
-            };
-
-            if similarity < min_fuzzy_similarity {
-                continue;
-            }
-
-            // Exclude file pairs that share the same (fs_id, inode) from reclaimable bytes.
-            let mut reclaimable: u64 = 0;
-            let mut shared_pairs: u64 = 0;
-            for entry in a.entries.intersection(&b.entries) {
-                let info_a = a.file_inodes.get(&entry.rel_path);
-                let info_b = b.file_inodes.get(&entry.rel_path);
-                if let (Some((inode_a, alloc_a)), Some((inode_b, alloc_b))) = (info_a, info_b) {
-                    if inode_a.is_some() && inode_a == inode_b {
-                        shared_pairs = shared_pairs.saturating_add(1);
-                    } else {
-                        reclaimable = reclaimable.saturating_add((*alloc_a).min(*alloc_b));
+                // Same-inode root directory pairs are already shared — never duplicates.
+                if let (Some(ka), Some(kb)) = (&a.root_inode, &b.root_inode) {
+                    if ka == kb {
+                        report.already_shared_paths = report.already_shared_paths.saturating_add(1);
+                        continue;
                     }
                 }
+
+                if a.entries.is_empty() && b.entries.is_empty() {
+                    continue;
+                }
+
+                let matching = a.entries.intersection(&b.entries).count();
+                let union = a.entries.union(&b.entries).count();
+                if union == 0 {
+                    continue;
+                }
+
+                let similarity = if a.tree_hash == b.tree_hash {
+                    100u8
+                } else {
+                    (((matching as f64) / (union as f64)) * 100.0)
+                        .round()
+                        .clamp(0.0, 100.0) as u8
+                };
+
+                if similarity < min_fuzzy_similarity {
+                    continue;
+                }
+
+                // Exclude file pairs that share the same (fs_id, inode) from reclaimable bytes.
+                let mut reclaimable: u64 = 0;
+                let mut shared_pairs: u64 = 0;
+                for entry in a.entries.intersection(&b.entries) {
+                    let info_a = a.file_inodes.get(&entry.rel_path);
+                    let info_b = b.file_inodes.get(&entry.rel_path);
+                    if let (Some((inode_a, alloc_a)), Some((inode_b, alloc_b))) = (info_a, info_b) {
+                        if inode_a.is_some() && inode_a == inode_b {
+                            shared_pairs = shared_pairs.saturating_add(1);
+                        } else {
+                            reclaimable = reclaimable.saturating_add((*alloc_a).min(*alloc_b));
+                        }
+                    }
+                }
+
+                report.already_shared_paths =
+                    report.already_shared_paths.saturating_add(shared_pairs);
+
+                // If all matching files share identical inodes, exclude the pair as already shared.
+                if matching > 0 && shared_pairs == matching as u64 {
+                    continue;
+                }
+
+                let (path_a, path_b, tree_hash_a, tree_hash_b) = if a.root_path <= b.root_path {
+                    (
+                        a.root_path.clone(),
+                        b.root_path.clone(),
+                        a.tree_hash.clone(),
+                        b.tree_hash.clone(),
+                    )
+                } else {
+                    (
+                        b.root_path.clone(),
+                        a.root_path.clone(),
+                        b.tree_hash.clone(),
+                        a.tree_hash.clone(),
+                    )
+                };
+
+                report.total_reclaimable_allocated_bytes = report
+                    .total_reclaimable_allocated_bytes
+                    .saturating_add(reclaimable);
+
+                let (spans_multiple_drives, drive_labels) =
+                    check_paths_drive_locality(&[path_a.clone(), path_b.clone()]);
+
+                report.fuzzy_duplicates.push(FuzzyDuplicateMatch {
+                    path_a,
+                    path_b,
+                    tree_hash_a,
+                    tree_hash_b,
+                    similarity,
+                    matching_files: matching,
+                    union_files: union,
+                    reclaimable_allocated_bytes: reclaimable,
+                    already_shared_paths: shared_pairs,
+                    spans_multiple_drives,
+                    drive_labels,
+                });
             }
-
-            report.already_shared_paths = report.already_shared_paths.saturating_add(shared_pairs);
-
-            // If all matching files share identical inodes, exclude the pair as already shared.
-            if matching > 0 && shared_pairs == matching as u64 {
-                continue;
-            }
-
-            let (path_a, path_b, tree_hash_a, tree_hash_b) = if a.root_path <= b.root_path {
-                (
-                    a.root_path.clone(),
-                    b.root_path.clone(),
-                    a.tree_hash.clone(),
-                    b.tree_hash.clone(),
-                )
-            } else {
-                (
-                    b.root_path.clone(),
-                    a.root_path.clone(),
-                    b.tree_hash.clone(),
-                    a.tree_hash.clone(),
-                )
-            };
-
-            report.total_reclaimable_allocated_bytes = report
-                .total_reclaimable_allocated_bytes
-                .saturating_add(reclaimable);
-
-            let (spans_multiple_drives, drive_labels) =
-                check_paths_drive_locality(&[path_a.clone(), path_b.clone()]);
-
-            report.fuzzy_duplicates.push(FuzzyDuplicateMatch {
-                path_a,
-                path_b,
-                tree_hash_a,
-                tree_hash_b,
-                similarity,
-                matching_files: matching,
-                union_files: union,
-                reclaimable_allocated_bytes: reclaimable,
-                already_shared_paths: shared_pairs,
-                spans_multiple_drives,
-                drive_labels,
-            });
         }
     }
 

@@ -22,7 +22,6 @@ use walkdir::WalkDir;
 use crate::fs_identity::{is_cloud_placeholder, is_reparse_or_symlink, is_self_excluded};
 use crate::lock::unix_now_secs;
 use crate::long_path::{strip_extended_prefix, to_extended_path};
-use crate::metrics;
 
 /// Weight for project manifest presence (strongest indicator).
 pub const WEIGHT_MANIFEST: f64 = 0.35;
@@ -68,6 +67,12 @@ const EXCLUDED_DIR_NAMES: &[&str] = &[
     "dist",
     "build",
     "caches",
+    "vendor",
+];
+
+/// Heavy artifact/cache directories skipped when walking inside an untracked candidate.
+const WALK_SKIP_DIR_NAMES: &[&str] = &[
+    "library", "temp", "obj", "logs", "builds", ".gradle", ".vs", ".idea", ".vscode", "out",
 ];
 
 /// File extensions recognized as real authored source code.
@@ -256,7 +261,9 @@ pub fn score_untracked_project(
             }
             if e.file_type().is_dir() {
                 let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                if EXCLUDED_DIR_NAMES.iter().any(|ex| name == *ex) {
+                if EXCLUDED_DIR_NAMES.iter().any(|ex| name == *ex)
+                    || WALK_SKIP_DIR_NAMES.iter().any(|ex| name == *ex)
+                {
                     return false;
                 }
             }
@@ -272,9 +279,9 @@ pub fn score_untracked_project(
             continue;
         }
 
-        if let Some((_app, alloc, _inode)) = metrics::measure_file_space(p) {
-            allocated_bytes = allocated_bytes.saturating_add(alloc);
-        }
+        let len = meta.len();
+        let alloc = if len == 0 { 0 } else { (len + 4095) & !4095 };
+        allocated_bytes = allocated_bytes.saturating_add(alloc);
 
         if let Ok(modified) = meta.modified() {
             if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
@@ -411,17 +418,47 @@ pub fn score_untracked_project(
     })
 }
 
-/// Score a batch of candidate project roots and sort highest-risk first.
+/// Score a batch of candidate project roots in parallel and sort highest-risk first.
 pub fn score_untracked_batch(
     candidates: &[PathBuf],
     excluded_roots: &[PathBuf],
     tracked_git_roots: &[PathBuf],
 ) -> Vec<UntrackedProjectEntry> {
-    let mut results: Vec<UntrackedProjectEntry> = candidates
-        .iter()
-        .filter_map(|p| score_untracked_project(p, excluded_roots, tracked_git_roots))
-        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results_lock: std::sync::Mutex<Vec<UntrackedProjectEntry>> =
+        std::sync::Mutex::new(Vec::new());
 
+    std::thread::scope(|s| {
+        for _ in 0..workers.min(candidates.len()) {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(cand) = candidates.get(idx) else {
+                        break;
+                    };
+                    if let Some(entry) =
+                        score_untracked_project(cand, excluded_roots, tracked_git_roots)
+                    {
+                        local.push(entry);
+                    }
+                }
+                if !local.is_empty() {
+                    if let Ok(mut g) = results_lock.lock() {
+                        g.extend(local);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut results = results_lock.into_inner().unwrap_or_default();
     results.sort_by(|a, b| {
         b.risk_score
             .partial_cmp(&a.risk_score)

@@ -115,10 +115,6 @@ pub fn ingest_copy_verified(
         total_bytes += n as u64;
     }
 
-    if let Err(e) = writer.sync_all() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CleanerError::io(&tmp_path, e));
-    }
     drop(writer);
 
     let actual_hex = hasher.finalize().to_hex().to_string();

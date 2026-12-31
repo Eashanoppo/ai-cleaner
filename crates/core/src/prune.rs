@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -919,10 +921,230 @@ pub struct UnityLibraryCleanReport {
     pub purged_immediately: bool,
 }
 
+/// Real-time file-deletion progress snapshot emitted when purging caches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionProgress {
+    pub phase: String,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_freed: u64,
+    pub current_path: String,
+}
+
+struct CollectedDeleteTree {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    estimated_allocated_bytes: u64,
+}
+
+fn collect_tree_fast<F>(
+    ext_dir: &Path,
+    phase: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(CollectedDeleteTree, bool)>
+where
+    F: FnMut(&DeletionProgress),
+{
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut est_alloc = 0u64;
+    let mut seen_count = 0u64;
+
+    for entry in WalkDir::new(ext_dir).follow_links(false) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok((
+                CollectedDeleteTree {
+                    files,
+                    dirs,
+                    estimated_allocated_bytes: est_alloc,
+                },
+                true,
+            ));
+        }
+        let entry = entry.map_err(|e| CleanerError::io(ext_dir, std::io::Error::other(e)))?;
+        let ft = entry.file_type();
+        let path = entry.path().to_path_buf();
+        if ft.is_dir() && !ft.is_symlink() {
+            dirs.push(path);
+        } else {
+            if let Ok(meta) = entry.metadata() {
+                let len = meta.len();
+                let alloc = if len == 0 { 0 } else { (len + 4095) & !4095 };
+                est_alloc = est_alloc.saturating_add(alloc);
+            }
+            files.push(path);
+            seen_count += 1;
+            if seen_count.is_multiple_of(1000) {
+                on_progress(&DeletionProgress {
+                    phase: phase.to_string(),
+                    files_done: 0,
+                    files_total: seen_count,
+                    bytes_freed: 0,
+                    current_path: format!("Scanning {seen_count} files..."),
+                });
+            }
+        }
+    }
+    Ok((
+        CollectedDeleteTree {
+            files,
+            dirs,
+            estimated_allocated_bytes: est_alloc,
+        },
+        false,
+    ))
+}
+
+fn remove_single_file_fast(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.is_dir() {
+                        return fs::remove_dir(path).map_err(|err| CleanerError::io(path, err));
+                    }
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(path, perms);
+                    }
+                }
+                return fs::remove_file(path).map_err(|err| CleanerError::io(path, err));
+            }
+            Err(CleanerError::io(path, e))
+        }
+    }
+}
+
+fn parallel_delete_collected<F>(
+    mut tree: CollectedDeleteTree,
+    phase: &str,
+    files_done_offset: &mut u64,
+    files_total_overall: u64,
+    bytes_freed_offset: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&DeletionProgress),
+{
+    let total_files_in_tree = tree.files.len() as u64;
+    let tree_allocated_bytes = tree.estimated_allocated_bytes;
+    let total_denom = files_total_overall.max(1);
+    let tree_denom = total_files_in_tree.max(1);
+
+    if !tree.files.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        let next_idx = AtomicUsize::new(0);
+        let done_in_tree = AtomicU64::new(0);
+        let base_done = *files_done_offset;
+        let first_err: Mutex<Option<CleanerError>> = Mutex::new(None);
+        let (tx, rx) = std::sync::mpsc::channel::<DeletionProgress>();
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let worker_tx = tx.clone();
+                let worker_files = &tree.files;
+                let worker_first_err = &first_err;
+                let worker_next_idx = &next_idx;
+                let worker_done = &done_in_tree;
+                s.spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if worker_first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        break;
+                    }
+                    let idx = worker_next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = worker_files.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = remove_single_file_fast(path) {
+                        if let Ok(mut g) = worker_first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                        }
+                        break;
+                    }
+                    let cur_tree_done = worker_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cur_tree_done.is_multiple_of(200) || cur_tree_done >= total_files_in_tree {
+                        let overall_done = base_done.saturating_add(cur_tree_done).min(total_denom);
+                        let tree_freed = tree_allocated_bytes
+                            .saturating_mul(cur_tree_done.min(tree_denom))
+                            / tree_denom;
+                        let current_path = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let _ = worker_tx.send(DeletionProgress {
+                            phase: phase.to_string(),
+                            files_done: overall_done,
+                            files_total: total_denom,
+                            bytes_freed: bytes_freed_offset.saturating_add(tree_freed),
+                            current_path,
+                        });
+                    }
+                });
+            }
+            drop(tx);
+            while let Ok(ev) = rx.recv() {
+                on_progress(&ev);
+            }
+        });
+
+        if let Ok(mut g) = first_err.into_inner() {
+            if let Some(err) = g.take() {
+                return Err(err);
+            }
+        }
+        *files_done_offset = (*files_done_offset).saturating_add(total_files_in_tree);
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+
+    // Delete directories bottom-up so every parent becomes empty before removal.
+    tree.dirs
+        .sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for d in &tree.dirs {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        if let Err(e) = fs::remove_dir(d) {
+            // Only fail if directory still exists and isn't already gone.
+            if d.exists() {
+                return Err(CleanerError::io(d, e));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Safely purge ONLY eligible Class A build caches (`.next`, `__pycache__`, `.turbo`, etc.)
 /// directly from `project_root` when the user explicitly opts to immediately reclaim space.
 /// Never touches Class B (`node_modules`/`.venv`) or Class C (`src/`, `dist/`, `build/`).
 pub fn purge_class_a_caches_safely(project_root: &Path) -> Result<u64> {
+    purge_class_a_caches_with_progress(project_root, &AtomicBool::new(false), |_| {})
+}
+
+/// Same as [`purge_class_a_caches_safely`] with real-time per-file deletion progress & cancellation.
+pub fn purge_class_a_caches_with_progress<F>(
+    project_root: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<u64>
+where
+    F: FnMut(&DeletionProgress),
+{
     let canon_proj = strip_extended_prefix(project_root);
     let candidates = evaluate_prune_candidates(&canon_proj);
     let eligible: Vec<PruneCandidateDecision> = candidates
@@ -939,10 +1161,16 @@ pub fn purge_class_a_caches_safely(project_root: &Path) -> Result<u64> {
             reason: PreconditionReason::OpenHandles(open_pids),
         });
     }
-    let mut reclaimed = 0u64;
+
+    let mut collected = Vec::with_capacity(eligible.len());
+    let mut total_files = 0u64;
     for cand in eligible {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let safe_target = ensure_safe_rel_under_root(&canon_proj, &cand.name)?;
-        if let Ok(meta) = fs::symlink_metadata(to_extended_path(&safe_target)) {
+        let ext_target = to_extended_path(&safe_target);
+        if let Ok(meta) = fs::symlink_metadata(&ext_target) {
             if is_symlink_or_reparse(&meta) {
                 return Err(CleanerError::Config(format!(
                     "refusing to delete symlink or reparse point: {}",
@@ -950,10 +1178,48 @@ pub fn purge_class_a_caches_safely(project_root: &Path) -> Result<u64> {
                 )));
             }
             if meta.is_dir() {
-                fs::remove_dir_all(to_extended_path(&safe_target))
-                    .map_err(|e| CleanerError::io(&safe_target, e))?;
-                reclaimed = reclaimed.saturating_add(cand.allocated_bytes);
+                let (tree, was_cancelled) =
+                    collect_tree_fast(&ext_target, "prune_caches", cancel, &mut on_progress)?;
+                total_files = total_files.saturating_add(tree.files.len() as u64);
+                collected.push((cand.name, cand.allocated_bytes, tree));
+                if was_cancelled {
+                    break;
+                }
             }
+        }
+    }
+
+    if collected.is_empty() {
+        return Ok(0);
+    }
+
+    let mut reclaimed = 0u64;
+    let mut files_done = 0u64;
+    let total_denom = total_files.max(1);
+    for (dir_name, alloc, mut tree) in collected {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        tree.estimated_allocated_bytes = alloc;
+        on_progress(&DeletionProgress {
+            phase: "prune_caches".to_string(),
+            files_done,
+            files_total: total_denom,
+            bytes_freed: reclaimed,
+            current_path: dir_name,
+        });
+        let was_cancelled = parallel_delete_collected(
+            tree,
+            "prune_caches",
+            &mut files_done,
+            total_denom,
+            reclaimed,
+            cancel,
+            &mut on_progress,
+        )?;
+        reclaimed = reclaimed.saturating_add(alloc);
+        if was_cancelled {
+            break;
         }
     }
     Ok(reclaimed)
@@ -969,6 +1235,28 @@ pub fn clean_unity_library_cache(
     apply: bool,
     purge_immediately: bool,
 ) -> Result<UnityLibraryCleanReport> {
+    clean_unity_library_cache_with_progress(
+        project_root,
+        store_base,
+        apply,
+        purge_immediately,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+}
+
+/// Same as [`clean_unity_library_cache`] with real-time per-file deletion progress & cancellation.
+pub fn clean_unity_library_cache_with_progress<F>(
+    project_root: &Path,
+    store_base: &Path,
+    apply: bool,
+    purge_immediately: bool,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<UnityLibraryCleanReport>
+where
+    F: FnMut(&DeletionProgress),
+{
     let canon_proj = strip_extended_prefix(project_root);
     let ext_root = to_extended_path(&canon_proj);
     if !ext_root
@@ -991,8 +1279,8 @@ pub fn clean_unity_library_cache(
             lib_dir.display()
         )));
     }
-    let (space, _) = metrics::measure_tree_space(&lib_dir);
     if !apply {
+        let (space, _) = metrics::measure_tree_space(&lib_dir);
         return Ok(UnityLibraryCleanReport {
             project_root: canon_proj,
             library_path: lib_dir,
@@ -1008,9 +1296,62 @@ pub fn clean_unity_library_cache(
             reason: PreconditionReason::OpenHandles(open_pids),
         });
     }
+
+    on_progress(&DeletionProgress {
+        phase: "unity_library".to_string(),
+        files_done: 0,
+        files_total: 1,
+        bytes_freed: 0,
+        current_path: "Scanning Library/ files...".to_string(),
+    });
+    let (tree, was_cancelled) =
+        collect_tree_fast(&ext_lib, "unity_library", cancel, &mut on_progress)?;
+    let allocated_bytes = tree.estimated_allocated_bytes;
+    let total_files = (tree.files.len() as u64).max(1);
+
+    if was_cancelled {
+        return Ok(UnityLibraryCleanReport {
+            project_root: canon_proj,
+            library_path: lib_dir,
+            allocated_bytes: 0,
+            applied: false,
+            purged_immediately: purge_immediately,
+        });
+    }
+
     if purge_immediately {
-        fs::remove_dir_all(&ext_lib).map_err(|e| CleanerError::io(&lib_dir, e))?;
+        let mut files_done = 0u64;
+        on_progress(&DeletionProgress {
+            phase: "unity_library".to_string(),
+            files_done: 0,
+            files_total: total_files,
+            bytes_freed: 0,
+            current_path: "Library/".to_string(),
+        });
+        let _ = parallel_delete_collected(
+            tree,
+            "unity_library",
+            &mut files_done,
+            total_files,
+            0,
+            cancel,
+            &mut on_progress,
+        )?;
+        on_progress(&DeletionProgress {
+            phase: "unity_library".to_string(),
+            files_done: total_files,
+            files_total: total_files,
+            bytes_freed: allocated_bytes,
+            current_path: "Library/ complete".to_string(),
+        });
     } else {
+        on_progress(&DeletionProgress {
+            phase: "unity_library".to_string(),
+            files_done: 0,
+            files_total: 1,
+            bytes_freed: 0,
+            current_path: "Moving Library/ to quarantine...".to_string(),
+        });
         let proj_fs = fs_identity::inspect_path(&canon_proj)?;
         let store = ContentStore::resolve_same_filesystem(store_base, &proj_fs)?;
         store.ensure_layout()?;
@@ -1021,11 +1362,18 @@ pub fn clean_unity_library_cache(
         let target_dest = q_dest.join("Library");
         fs::rename(&ext_lib, to_extended_path(&target_dest))
             .map_err(|e| CleanerError::io(&lib_dir, e))?;
+        on_progress(&DeletionProgress {
+            phase: "unity_library".to_string(),
+            files_done: 1,
+            files_total: 1,
+            bytes_freed: allocated_bytes,
+            current_path: "Quarantined Library/".to_string(),
+        });
     }
     Ok(UnityLibraryCleanReport {
         project_root: canon_proj,
         library_path: lib_dir,
-        allocated_bytes: space.allocated_bytes,
+        allocated_bytes,
         applied: true,
         purged_immediately: purge_immediately,
     })

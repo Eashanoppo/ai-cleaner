@@ -158,6 +158,13 @@ pub enum IpcRequest {
         purge_immediately: bool,
         confirmed_yes: bool,
     },
+    RunSelectedOptions {
+        dedupe_roots: Vec<String>,
+        cache_roots: Vec<String>,
+        unity_roots: Vec<String>,
+        purge_immediately: bool,
+        confirmed_yes: bool,
+    },
     WakeProject {
         project_root: String,
     },
